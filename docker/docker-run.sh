@@ -15,8 +15,10 @@ fi
 if ! [ -f ./etc/broker.xml ]; then
     # The user and password are one argument each, whatever they hold
     # (Artemis's script splits them at spaces and expands wildcards in them).
-    # EXTRA_ARGS is options, split at spaces but not expanded.
-    read -r -a EXTRA <<< "${EXTRA_ARGS}"
+    # EXTRA_ARGS is options, split at spaces and line breaks but not
+    # expanded (read to its end: a value given on several lines keeps them
+    # all; read stops with a status at the end, which is no error).
+    read -r -d "" -a EXTRA <<< "${EXTRA_ARGS}" || :
     /opt/saranga/bin/saranga create --user "${ARTEMIS_USER}" --password "${ARTEMIS_PASSWORD}" \
         --silent "${LOGIN_OPTION}" "${EXTRA[@]}" .
     if [ -d ./etc-override ]; then

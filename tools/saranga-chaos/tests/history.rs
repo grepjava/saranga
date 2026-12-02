@@ -116,3 +116,25 @@ fn bad_lines_are_refused() {
     assert!(parse("0 ok peek 1 0 1").is_err());
     assert!(parse("x ok enqueue 1 0 1").is_err());
 }
+
+/// Order is not checked, even where the timings put the enqueues and the
+/// dequeues one after the other: the runs' clients are several consumers
+/// that prefetch, roll back and fail over, so a broker gives messages out of
+/// order without fault (a message waiting in one consumer's buffer is taken
+/// after a later one another consumer took; a message rolled back or
+/// delivered again comes after later ones). Artemis keeps order only for one
+/// producer and one consumer, without redelivery. The model is Jepsen's
+/// total queue: what is sent is received once.
+#[test]
+fn dequeues_out_of_order_are_valid() {
+    let report = check(
+        &parse(
+            "0 ok enqueue 1 0 10
+             0 ok enqueue 2 11 20
+             1 ok dequeue 2 21 30
+             1 ok dequeue 1 31 40",
+        )
+        .unwrap(),
+    );
+    assert!(report.valid(), "{report}");
+}

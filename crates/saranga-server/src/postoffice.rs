@@ -3,7 +3,7 @@
 //! the address and queue management of `ActiveMQServerImpl` and
 //! `ServerSessionImpl` (`createQueue`, `checkAutoCreate`, the queries).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -531,6 +531,28 @@ pub struct PostOffice {
     /// What the last deployment of the configured addresses wrote into
     /// their queues' configurations.
     deployed: Mutex<Vec<crate::reload::DeployedQueue>>,
+    /// Addresses removed whose paging store, duplicate-ID cache and
+    /// retroactive resources are still being cleaned up, by name: an
+    /// address of the same name is not made until they are, or the
+    /// clean-up would take what the new one has just made.
+    retiring: (Mutex<HashSet<Name>>, std::sync::Condvar),
+}
+
+/// An address name being cleaned up after its removal; dropping it lets an
+/// address of that name be made again, whatever ended the clean-up.
+struct Retiring<'a> {
+    post_office: &'a PostOffice,
+    name: Name,
+}
+
+impl Drop for Retiring<'_> {
+    fn drop(&mut self) {
+        let (set, cleaned) = &self.post_office.retiring;
+        set.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&*self.name);
+        cleaned.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -574,6 +596,7 @@ impl PostOffice {
             strict_delivery_count: AtomicBool::new(false),
             mirrors: crate::mirror::Mirrors::default(),
             deployed: Mutex::default(),
+            retiring: Default::default(),
         })
     }
 
@@ -1192,6 +1215,54 @@ impl PostOffice {
         guard
     }
 
+    /// The state, to make the address `name` in: once an address of that
+    /// name removed has been cleaned up. It is waited for without the state
+    /// (its clean-up takes it), and checked again with it.
+    fn write_unretired(&self, name: &str) -> std::sync::RwLockWriteGuard<'_, State> {
+        loop {
+            self.wait_retired(name);
+            let state = self.write();
+            if state.addresses.contains_key(name) || !self.is_retiring(name) {
+                return state;
+            }
+        }
+    }
+
+    fn is_retiring(&self, name: &str) -> bool {
+        self.retiring
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
+    }
+
+    fn wait_retired(&self, name: &str) {
+        let (set, cleaned) = &self.retiring;
+        let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.contains(name) {
+            return;
+        }
+        crate::blocking::off_the_workers(|| {
+            while set.contains(name) {
+                set = cleaned.wait(set).unwrap_or_else(|e| e.into_inner());
+            }
+        });
+    }
+
+    /// Marks `name` as being cleaned up after its address went (with the
+    /// state held); the guard returned ends it.
+    fn retire(&self, name: &str) -> Retiring<'_> {
+        self.retiring
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into());
+        Retiring {
+            post_office: self,
+            name: name.into(),
+        }
+    }
+
     fn io(e: saranga_journal::JournalError) -> BrokerError {
         BrokerError::new(saranga_core_protocol::ErrorType::IoError, e.to_string())
     }
@@ -1312,7 +1383,7 @@ impl PostOffice {
         auto_created: bool,
         temporary: bool,
     ) -> Result<AddressInfo> {
-        let mut state = self.write();
+        let mut state = self.write_unretired(name);
         if let Some(entry) = state.addresses.get_mut(name) {
             if entry.info.routing_types != routing_types {
                 for q in &entry.queues {
@@ -1363,7 +1434,7 @@ impl PostOffice {
             // beforeAddAddress, outside the lock: the address has no ID yet.
             drop(state);
             self.plugins.check(|p| p.before_add_address(&info, false))?;
-            state = self.write();
+            state = self.write_unretired(name);
             if state.addresses.contains_key(name) {
                 drop(state);
                 return self.add_or_update_address(name, routing_types, auto_created, temporary);
@@ -1403,14 +1474,14 @@ impl PostOffice {
     /// address, and whether it was added.
     pub fn add_address_info(&self, mut info: AddressInfo) -> Result<(AddressInfo, bool)> {
         let name = info.name.clone();
-        let mut state = self.write();
+        let mut state = self.write_unretired(&name);
         if let Some(entry) = state.addresses.get(&*name) {
             return Ok((entry.info.clone(), false));
         }
         if !self.plugins.is_empty() {
             drop(state);
             self.plugins.check(|p| p.before_add_address(&info, false))?;
-            state = self.write();
+            state = self.write_unretired(&name);
             if let Some(entry) = state.addresses.get(&*name) {
                 return Ok((entry.info.clone(), false));
             }
@@ -1479,12 +1550,21 @@ impl PostOffice {
                     tracing::warn!("removing address {name}: {e}");
                 }
                 let info = state.addresses.remove(name).map(|e| e.info);
+                // The name is free once its store, cache and retroactive
+                // resources are gone: an address of the same name made
+                // meanwhile would have them taken from it (Artemis cleans up
+                // the last two under the post office's lock, the store after
+                // it, by name).
+                let retiring = self.retire(name);
                 drop(state);
+                #[cfg(test)]
+                retire_tests::pause_after_release();
                 self.forget_positions(|k| *k.0 != *name);
                 // deletePageStore.
                 self.paging().delete_store(name);
                 self.remove_retroactive_resources(name);
                 self.delete_duplicate_cache(name);
+                drop(retiring);
                 self.plugins
                     .each(|p| p.after_remove_address(name, info.as_ref()));
                 if let Some(info) = &info {
@@ -4122,5 +4202,92 @@ fn paged_added(tx: Option<&crate::transaction::TxRef>, queues: &[Queue]) {
             .paging
             .added
             .extend(queues.iter().cloned()),
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::BrokerConfig;
+
+    type Pause = (Sender<()>, Receiver<()>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+    /// Pauses the next address removal just after it frees the name,
+    /// before its clean-up: it says it got there, and waits to go on.
+    pub(super) fn pause_after_release() {
+        let pause = PAUSE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((reached, go)) = pause {
+            let _ = reached.send(());
+            let _ = go.recv();
+        }
+    }
+
+    /// An address is made again while the one of that name removed is still
+    /// being cleaned up: its queue must end up on the paging store the
+    /// broker holds for the name, not on the one the clean-up destroys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_address_made_again_while_the_old_one_is_cleaned_up_keeps_its_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = saranga_config::BrokerConfig::parse(
+            r#"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+                 <persistence-enabled>true</persistence-enabled>
+                 <journal-file-size>102400</journal-file-size>
+               </core></configuration>"#,
+        )
+        .unwrap();
+        let config =
+            BrokerConfig::from_file_config(&file, Arc::new(SelectorFilters), dir.path()).unwrap();
+        let broker = crate::Broker::start(config).await.unwrap();
+        let po = broker.post_office().clone();
+        let queue = |name: &str| {
+            let mut spec = QueueSpec::new(name, "a");
+            spec.auto_create_address = Some(true);
+            spec.durable = true;
+            spec
+        };
+        po.create_queue(queue("q1"), false).unwrap();
+        assert!(po.paging().existing_store("a").is_some());
+        po.delete_queue("q1", true, false).unwrap();
+
+        let (reached, at_pause) = channel();
+        let (go, wait_go) = channel();
+        *PAUSE.lock().unwrap() = Some((reached, wait_go));
+        let rt = tokio::runtime::Handle::current();
+        let remover = {
+            let (po, rt) = (po.clone(), rt.clone());
+            std::thread::spawn(move || {
+                let _rt = rt.enter();
+                po.remove_address("a")
+            })
+        };
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the removal freed the name");
+        let maker = {
+            let po = po.clone();
+            std::thread::spawn(move || {
+                let _rt = rt.enter();
+                po.create_queue(queue("q2"), false).map(|_| ())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let made_during_clean_up = maker.is_finished();
+        go.send(()).unwrap();
+        assert!(remover.join().unwrap());
+        maker.join().unwrap().unwrap();
+
+        let q2 = po.queue("q2").unwrap();
+        let attached = q2.page_subscription().and_then(|s| s.store());
+        let held = po.paging().existing_store("a");
+        assert!(
+            matches!((&attached, &held), (Some(a), Some(h)) if Arc::ptr_eq(a, h)),
+            "the new queue is not on the address's paging store (made during the clean-up: {made_during_clean_up})"
+        );
+        broker.stop().unwrap();
     }
 }

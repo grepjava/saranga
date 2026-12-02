@@ -1,7 +1,5 @@
 //! `saranga data`: tools on a broker's data directory (`artemis data`).
 
-use std::io::Write;
-
 mod compact;
 mod database;
 pub mod dirs;
@@ -130,8 +128,7 @@ fn print(a: &PrintArgs) -> anyhow::Result<()> {
         saranga_protocol_amqp::describe::register();
         let tables = saranga_server::storage::read_tables(&store)?;
         database::print(&mut out, &tables, a.safe)?;
-        out.flush()?;
-        return Ok(());
+        return out.into_inner().map_err(|e| e.into_error())?.finish();
     }
     let d = parameter_dirs(&a.dirs)?;
     let opts = PrintDataOptions {
@@ -145,8 +142,7 @@ fn print(a: &PrintArgs) -> anyhow::Result<()> {
     let (bindings, journal, paging) = (d.bindings, d.journal, d.paging);
     saranga_protocol_amqp::describe::register();
     print_data(&mut out, &bindings, &journal, &paging, &opts)?;
-    out.flush()?;
-    Ok(())
+    out.into_inner().map_err(|e| e.into_error())?.finish()
 }
 
 #[cfg(test)]

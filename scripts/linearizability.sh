@@ -13,7 +13,9 @@
 # "saranga-chaos check" compares the history with the model of a queue:
 # every send whose commit returned is received, nothing is received twice
 # unless the client was told the outcome was unknown, nothing is received
-# whose send failed or before it was sent. Only safety fails a run: a pair
+# whose send failed or before it was sent (Jepsen's total queue: order is not
+# checked, as several consumers that prefetch, roll back and fail over get
+# messages out of order without fault). Only safety fails a run: a pair
 # that the faults keep from taking over during the rounds is noted.
 #
 #   scripts/linearizability.sh <shared-store|replication|pluggable> [A] [B]

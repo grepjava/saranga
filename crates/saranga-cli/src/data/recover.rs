@@ -197,5 +197,5 @@ pub fn run(args: &RecoverArgs) -> anyhow::Result<()> {
     }
     out.sync()?;
     out.stop()?;
-    Ok(())
+    print.finish()
 }

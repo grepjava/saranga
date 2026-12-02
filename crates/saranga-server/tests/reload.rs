@@ -547,3 +547,52 @@ async fn reload_makes_acceptors_off_the_workers() {
     );
     broker.stop().unwrap();
 }
+
+/// An acceptor a reload could not start (its port taken) or make is tried
+/// again by the next reload, though its parameters are the same; one stopped
+/// through management stays stopped.
+#[tokio::test]
+async fn an_acceptor_that_failed_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = start(&xml(false, ""), dir.path()).await;
+    broker.set_configured_acceptors(Vec::new());
+    let [late, made_late, stopped] = std::array::from_fn(|_| free_port());
+    let uri = |port: u16| format!("tcp://127.0.0.1:{port}?protocols=CORE");
+    let acceptors = [
+        ("late", uri(late)),
+        ("made-late", uri(made_late)),
+        ("stopped", uri(stopped)),
+    ];
+    // late's port is taken; made-late cannot be made.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", late)).unwrap();
+    let mut first = plan(&acceptors);
+    let create = first.create;
+    first.create = Box::new(move |name| {
+        if name == "made-late" {
+            Err("its key store cannot be read".to_owned())
+        } else {
+            create(name)
+        }
+    });
+    let mut reload = Reload::from_file_config(&xml(false, "")).unwrap();
+    reload.acceptors = Some(first);
+    assert!(broker.reload(reload).await.is_err(), "late's port is taken");
+    assert!(listens(stopped));
+    broker.stop_acceptor("stopped").await.unwrap();
+    assert!(!listens(stopped));
+    drop(taken);
+
+    let mut reload = Reload::from_file_config(&xml(false, "")).unwrap();
+    reload.acceptors = Some(plan(&acceptors));
+    broker.reload(reload).await.unwrap();
+    assert!(listens(late), "the acceptor whose port was taken starts");
+    assert!(
+        listens(made_late),
+        "the acceptor that could not be made starts"
+    );
+    assert!(
+        !listens(stopped),
+        "the acceptor management stopped stays stopped"
+    );
+    broker.stop().unwrap();
+}

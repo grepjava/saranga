@@ -94,13 +94,15 @@ impl Broker {
         );
         reloading("security settings");
         if let Some(security) = &self.security {
-            security.set_repository(reload.security_settings);
-            // recoverStoredSecuritySettings: what management stored stays.
+            // recoverStoredSecuritySettings: what management stored stays,
+            // joined to the file's settings before they are published.
+            let mut settings = reload.security_settings;
             for (address_match, (_, setting)) in self.security_records().iter() {
-                if let Err(e) = security.add_match(address_match, setting.clone()) {
+                if let Err(e) = settings.add_match(address_match, setting.clone()) {
                     tracing::warn!("security setting {address_match}: {e}");
                 }
             }
+            security.set_repository(settings);
         }
 
         reloading("address settings");

@@ -79,7 +79,7 @@ pub fn run(args: ExportArgs) -> anyhow::Result<()> {
     exporter.warn_unknown_queues();
     exporter.message_journal(&d.journal, file_size)?;
     exporter.print(&d.paging)?;
-    Ok(())
+    exporter.finish()
 }
 
 /// `RelationalDatabaseXmlDataExporter`: the same document, from the tables.
@@ -87,7 +87,7 @@ pub fn run(args: ExportArgs) -> anyhow::Result<()> {
 /// the printing reads them from there.
 fn from_tables(
     args: &ExportArgs,
-    out: Box<dyn Write + '_>,
+    out: super::dirs::Output,
     store: &saranga_server::storage::DatabaseConfig,
 ) -> anyhow::Result<()> {
     let tables = saranga_server::storage::read_tables(store)?;
@@ -111,7 +111,7 @@ fn from_tables(
     exporter.tables(&tables)?;
     exporter.warn_unknown_queues();
     exporter.print(bodies.path())?;
-    Ok(())
+    exporter.finish()
 }
 
 /// A queue binding: its name, address, filter and routing type.
@@ -149,7 +149,7 @@ struct Exporter<'a> {
     /// whose individual cursor acknowledgements were deleted then.
     page_completes: HashMap<i64, HashSet<i64>>,
     page_txs: HashSet<i64>,
-    xml: Xml<std::io::BufWriter<Box<dyn Write + 'a>>>,
+    xml: Xml<std::io::BufWriter<super::dirs::Output>>,
     amqp: std::sync::Arc<saranga_server::message::NativeDecoder>,
 }
 
@@ -397,6 +397,15 @@ impl Exporter<'_> {
             }),
             Err(_) => self.persisted(data, Some(id)),
         }
+    }
+
+    /// The export is whole: its output is flushed and put in place.
+    fn finish(self) -> anyhow::Result<()> {
+        self.xml
+            .into_inner()
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .finish()
     }
 
     fn large_file(&self, id: i64) -> PathBuf {
@@ -1080,5 +1089,28 @@ mod page_complete_tests {
         std::fs::create_dir(&page).unwrap();
         let (result, _) = export(dir.path());
         assert_fails_naming(result, "000000016.page");
+    }
+
+    /// An export that fails leaves the file an earlier one wrote as it was
+    /// (Artemis empties it first); one that succeeds replaces it.
+    #[test]
+    fn a_failed_export_leaves_the_earlier_output() {
+        let dir = golden("core-large");
+        let out = dir.path().join("out.xml");
+        std::fs::write(&out, b"the earlier export").unwrap();
+        std::fs::remove_dir_all(dir.path().join("data/bindings")).unwrap();
+        let _ = export(dir.path());
+        assert_eq!(std::fs::read(&out).unwrap(), b"the earlier export");
+
+        let dir = golden("core-large");
+        let out = dir.path().join("out.xml");
+        std::fs::write(&out, b"the earlier export").unwrap();
+        let (result, xml) = export(dir.path());
+        result.unwrap();
+        assert!(
+            xml.contains("</activemq-journal>"),
+            "replaced: {}",
+            &xml[..xml.len().min(80)]
+        );
     }
 }

@@ -1,5 +1,9 @@
 //! Checks a history of queue operations, Jepsen style, against the model of
-//! a queue: what is sent is received once.
+//! a queue: what is sent is received once (Jepsen's total queue). Order is
+//! not checked: the runs' consumers prefetch, roll back and fail over, and a
+//! broker gives messages to several such consumers out of order without
+//! fault (Artemis keeps order only for one producer and one consumer,
+//! without redelivery).
 //!
 //! A history has a line for each operation a client process completed:
 //!

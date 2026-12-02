@@ -55,6 +55,11 @@ d=$(entry empty ARTEMIS_USER=artemis ARTEMIS_PASSWORD=artemis ANONYMOUS_LOGIN=tr
 expect "no EXTRA_ARGS adds no argument" \
   "$(printf '%s\n' create --user artemis --password artemis --silent --allow-anonymous .)" "$(cat "$d/args")"
 
+d=$(entry multiline ARTEMIS_USER=artemis ARTEMIS_PASSWORD=artemis $'EXTRA_ARGS=--http-host 0.0.0.0\n--relax-jolokia\n  --name x')
+expect "EXTRA_ARGS on several lines keeps every line" \
+  "$(printf '%s\n' create --user artemis --password artemis --silent --require-login \
+      --http-host 0.0.0.0 --relax-jolokia --name x .)" "$(cat "$d/args")"
+
 d=$(OVERRIDE='my broker.xml' entry override ARTEMIS_USER=artemis ARTEMIS_PASSWORD=artemis EXTRA_ARGS=)
 expect "an override file with a space in its name is copied" "yes" \
   "$([ -f "$d/etc/my broker.xml" ] && echo yes || echo no)"

@@ -3,6 +3,7 @@
 //! (`LockAbstract`).
 
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -125,15 +126,80 @@ impl DbArgs {
         }
     }
 
-    /// Where the tool prints: `--output`, created once the lock is held,
-    /// else standard output.
-    pub fn out(&self) -> anyhow::Result<Box<dyn std::io::Write>> {
-        Ok(match &self.output {
+    /// Where the tool writes: stdout, or `--output`. The file is written
+    /// beside its place and put there by [`Output::finish`], once the tool
+    /// has succeeded: a run that fails (a directory missing, a body that
+    /// cannot be read) leaves the file there as it was. Artemis opens the
+    /// file, emptying it, before the tool runs.
+    pub fn out(&self) -> anyhow::Result<Output> {
+        Ok(Output(match &self.output {
             Some(p) => {
-                Box::new(File::create(p).with_context(|| format!("creating {}", p.display()))?)
+                let dir = match p.parent() {
+                    Some(d) if !d.as_os_str().is_empty() => d,
+                    _ => std::path::Path::new("."),
+                };
+                let mut b = tempfile::Builder::new();
+                b.prefix(".saranga-output-");
+                // As File::create makes it, the umask applied.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    b.permissions(std::fs::Permissions::from_mode(0o666));
+                }
+                let tmp = b
+                    .tempfile_in(dir)
+                    .with_context(|| format!("creating {}", p.display()))?;
+                Target::File {
+                    tmp,
+                    dest: p.clone(),
+                }
             }
-            None => Box::new(std::io::stdout()),
-        })
+            None => Target::Stdout(std::io::stdout()),
+        }))
+    }
+}
+
+/// A tool's output, from [`DbArgs::out`].
+pub struct Output(Target);
+
+enum Target {
+    Stdout(std::io::Stdout),
+    File {
+        tmp: tempfile::NamedTempFile,
+        dest: PathBuf,
+    },
+}
+
+impl Output {
+    /// The tool succeeded: the output is flushed and, for `--output`, put in
+    /// the file's place. Dropped without this, a file written goes away.
+    pub fn finish(self) -> anyhow::Result<()> {
+        match self.0 {
+            Target::Stdout(mut s) => Ok(s.flush()?),
+            Target::File { mut tmp, dest } => {
+                tmp.flush()?;
+                tmp.persist(&dest)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("writing {}", dest.display()))?;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::io::Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &mut self.0 {
+            Target::Stdout(s) => s.write(buf),
+            Target::File { tmp, .. } => tmp.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.0 {
+            Target::Stdout(s) => s.flush(),
+            Target::File { tmp, .. } => tmp.flush(),
+        }
     }
 }
 
@@ -382,5 +448,44 @@ mod tests {
         );
         args.large_messages = args.bindings.clone();
         assert!(args.resolve().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use std::io::Write;
+
+    use super::DbArgs;
+
+    fn args(output: &std::path::Path) -> DbArgs {
+        DbArgs {
+            output: Some(output.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    /// A tool's `--output` file changes only when the tool finishes: written
+    /// and dropped, the file is as it was; finished, it holds the output.
+    #[test]
+    fn output_replaces_the_file_only_when_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.txt");
+        std::fs::write(&path, b"before").unwrap();
+        let mut out = args(&path).out().unwrap();
+        out.write_all(b"after").unwrap();
+        out.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"before",
+            "written over before the end"
+        );
+        drop(out);
+        assert_eq!(std::fs::read(&path).unwrap(), b"before");
+        let mut out = args(&path).out().unwrap();
+        out.write_all(b"after").unwrap();
+        out.finish().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        // Nothing is left behind beside it.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -2,7 +2,7 @@
 //! reaches them): each listens under its name until management stops it,
 //! and `reload` binds it again with its TLS stores read again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use saranga_config::TransportParams;
@@ -22,6 +22,12 @@ pub(crate) struct Acceptors {
     /// Every configured acceptor's parameters by name, those Saranga does
     /// not open included (`RemotingServiceImpl.acceptorsConfig`).
     configured: Mutex<HashMap<String, TransportParams>>,
+    /// The acceptors the last reload could not make or start: the next one
+    /// tries them again though their parameters are the same. (Artemis
+    /// records the parameters before it makes them, so it skips them.) One
+    /// stopped through management, or not started for `autoStart`, is not
+    /// among them and stays as it is.
+    failed: Mutex<HashSet<String>>,
 }
 
 /// The acceptors of a configuration read again, for
@@ -203,10 +209,17 @@ impl Broker {
         let mut to_create = Vec::new();
         {
             let mut configured = self.acceptors.configured();
+            let failed = std::mem::take(
+                &mut *self
+                    .acceptors
+                    .failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
             for (name, params) in &updated {
                 match configured.get(name) {
                     None => to_create.push(name.clone()),
-                    Some(previous) if !previous.same(params) => {
+                    Some(previous) if !previous.same(params) || failed.contains(name) => {
                         to_create.push(name.clone());
                         to_stop.push(name.clone());
                     }
@@ -259,12 +272,16 @@ impl Broker {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!("AMQ222080: Error creating acceptor: {name}\n{e}"),
+                Err(e) => {
+                    tracing::warn!("AMQ222080: Error creating acceptor: {name}\n{e}");
+                    self.acceptor_failed(name);
+                }
             }
         }
         let mut first_error = None;
         for r in to_start {
             if let Err(e) = self.listen(&r).await {
+                self.acceptor_failed(&r.name);
                 let params = updated
                     .iter()
                     .find(|(n, _)| *n == r.name)
@@ -287,6 +304,16 @@ impl Broker {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// An acceptor a reload could not make or start: the next reload tries it
+    /// again.
+    fn acceptor_failed(&self, name: &str) {
+        self.acceptors
+            .failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned());
     }
 
     /// `NettyAcceptor.internalStart`: binds and accepts, unless already
