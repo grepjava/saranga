@@ -95,18 +95,33 @@ impl DuplicateIdCache {
 
     /// Gives back an ID [`Self::reserve`] took, for a send that failed.
     pub fn release(&mut self, id: &[u8]) {
-        if let Some(n) = self.reserved.get_mut(id) {
-            *n -= 1;
-            if *n == 0 {
-                self.reserved.remove(id);
-            }
-        }
+        self.take_reserved(id);
     }
 
-    /// The send that reserved the ID succeeded: it takes its slot.
+    fn take_reserved(&mut self, id: &[u8]) -> bool {
+        let Some(n) = self.reserved.get_mut(id) else {
+            return false;
+        };
+        *n -= 1;
+        if *n == 0 {
+            self.reserved.remove(id);
+        }
+        true
+    }
+
+    /// The send that reserved the ID succeeded: it takes its slot, unless
+    /// [`Self::clear`] or [`Self::remove`] already removed the reservation.
     pub fn confirm(&mut self, id: Vec<u8>, record: i64) {
-        self.release(&id);
-        self.add_in_memory(id, record);
+        if self.size == 0 {
+            return;
+        }
+        if self.take_reserved(&id) {
+            self.add_in_memory(id, record);
+        } else if let Some(s) = &self.storage
+            && let Err(e) = s.delete_record(record)
+        {
+            tracing::warn!("AMQ222055: Error on deleting duplicate cache: {e}");
+        }
     }
 
     /// `load`: the IDs found in the journal, oldest first. Those beyond the
@@ -168,19 +183,20 @@ impl DuplicateIdCache {
         }
     }
 
-    /// `deleteFromCache`: removes an ID and deletes its record. False when
-    /// it was not there.
+    /// `deleteFromCache`: removes an ID (including any in-flight reservation)
+    /// and deletes its record. False when it was not there.
     pub fn remove(&mut self, id: &[u8]) -> bool {
-        let Some(slot) = self.index.remove(id) else {
-            return false;
-        };
-        if let Some((_, record)) = self.slots[slot].take()
-            && let Some(s) = &self.storage
-            && let Err(e) = s.delete_record(record)
-        {
-            tracing::warn!("AMQ222055: Error on deleting duplicate cache: {e}");
+        let mut removed = self.reserved.remove(id).is_some();
+        if let Some(slot) = self.index.remove(id) {
+            if let Some((_, record)) = self.slots[slot].take()
+                && let Some(s) = &self.storage
+                && let Err(e) = s.delete_record(record)
+            {
+                tracing::warn!("AMQ222055: Error on deleting duplicate cache: {e}");
+            }
+            removed = true;
         }
-        true
+        removed
     }
 
     /// `getMap`: the IDs held, oldest first, with their records.
@@ -206,6 +222,7 @@ impl DuplicateIdCache {
         let records: Vec<i64> = self.slots.iter().flatten().map(|(_, r)| *r).collect();
         self.slots.clear();
         self.index.clear();
+        self.reserved.clear();
         self.pos = 0;
         let Some(s) = &self.storage else {
             return;
@@ -481,6 +498,24 @@ mod tests {
         c.confirm(b"2".to_vec(), 2);
         assert!(!c.contains(b"1") && c.contains(b"2"));
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn clear_and_remove_drop_reserved_ids() {
+        let mut c = DuplicateIdCache::new("a", 2, None);
+        c.reserve(b"1");
+        assert!(c.contains(b"1"));
+        assert!(c.remove(b"1"));
+        assert!(!c.contains(b"1"));
+        c.confirm(b"1".to_vec(), 1);
+        assert!(!c.contains(b"1"), "a removed reservation is not re-added");
+
+        c.reserve(b"2");
+        assert!(c.contains(b"2"));
+        c.clear(|| 99);
+        assert!(!c.contains(b"2"));
+        c.confirm(b"2".to_vec(), 2);
+        assert!(!c.contains(b"2"), "a cleared reservation is not re-added");
     }
 
     #[test]
