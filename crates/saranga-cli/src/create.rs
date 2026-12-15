@@ -403,6 +403,10 @@ struct Database {
     jdbc_connection_url: Option<String>,
     #[arg(long = "jdbc-driver-class-name", hide = true)]
     jdbc_driver_class_name: Option<String>,
+    #[arg(long = "jdbc-user", hide = true)]
+    jdbc_user: Option<String>,
+    #[arg(long = "jdbc-password", hide = true)]
+    jdbc_password: Option<String>,
     #[arg(long = "jdbc-network-timeout", hide = true)]
     jdbc_network_timeout: Option<String>,
     #[arg(long = "jdbc-lock-renew-period", hide = true)]
@@ -490,6 +494,18 @@ impl Database {
                 "org.postgresql.Driver".to_owned(),
             ),
         );
+        let optional_element = |name: &str, value: &Option<String>| match value.as_deref() {
+            Some(v) if !v.is_empty() => element(name, xml_escape(v)),
+            _ => String::new(),
+        };
+        f.put(
+            "${jdbcUserConfig}",
+            optional_element("jdbc-user", &self.jdbc_user),
+        );
+        f.put(
+            "${jdbcPasswordConfig}",
+            optional_element("jdbc-password", &self.jdbc_password),
+        );
         f.put(
             "${jdbcNetworkTimeout}",
             or(
@@ -574,6 +590,12 @@ impl Database {
             ),
         );
     }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// `Create.run`.
@@ -1487,6 +1509,27 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line} in {text}");
         }
+        assert!(!text.contains("<jdbc-user>"), "{text}");
+        assert!(!text.contains("<jdbc-password>"), "{text}");
+        assert!(!text.contains("${"), "{text}");
+
+        let with_creds = database(&[
+            "--database-storage",
+            "--jdbc-connection-url",
+            "jdbc:postgresql://h/d",
+            "--jdbc-user",
+            "broker",
+            "--jdbc-password",
+            "a&b<c>",
+        ]);
+        let mut f = Filters::default();
+        with_creds.put(&mut f);
+        let text = f.read("etc/database-store.txt").unwrap();
+        assert!(text.contains("<jdbc-user>broker</jdbc-user>"), "{text}");
+        assert!(
+            text.contains("<jdbc-password>a&amp;b&lt;c&gt;</jdbc-password>"),
+            "{text}"
+        );
         assert!(!text.contains("${"), "{text}");
     }
 
