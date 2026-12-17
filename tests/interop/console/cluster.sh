@@ -15,7 +15,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 DIST="${ARTEMIS_DIST:-$ROOT/reference/activemq-artemis/artemis-distribution/target/apache-artemis-$VERSION-bin/apache-artemis-$VERSION}"
 export MSYS_NO_PATHCONV=1
 native() { command -v cygpath >/dev/null && cygpath -m "$1" || echo "$1"; }

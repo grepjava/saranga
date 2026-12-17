@@ -83,7 +83,7 @@ impl TransportParams {
 }
 
 /// `TransportConstants.ALLOWABLE_ACCEPTOR_KEYS`.
-const ALLOWABLE_ACCEPTOR_KEYS: [&str; 70] = [
+const ALLOWABLE_ACCEPTOR_KEYS: [&str; 77] = [
     "sslEnabled",
     "sslAutoReload",
     "sslHandshakeTimeout",
@@ -154,6 +154,13 @@ const ALLOWABLE_ACCEPTOR_KEYS: [&str; 70] = [
     "proxyProtocolEnabled",
     "crcOptions",
     "ocspResponderURL",
+    "stompMaxFrameSize",
+    "stompInitialMaxFrameSize",
+    "mqttMaxPacketSize",
+    "rejectUnexpectedDuplicatePacketId",
+    "openwireInitialMaxFrameSize",
+    "openwireMaxFrameSize",
+    "openwireMaxInflatedMessageDataSize",
 ];
 
 /// `TransportConstants.ALLOWABLE_CONNECTOR_KEYS`.

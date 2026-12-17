@@ -2,6 +2,7 @@
 
 use anyhow::bail;
 use saranga_server::management::json::Json;
+use saranga_storage::table::TableOut;
 
 use super::management::{Reply, perform, perform_simple};
 use super::{ConnectionArgs, UsageError};
@@ -387,6 +388,9 @@ pub struct StatArgs {
     /// Prints the queue stat information in JSON format, useful for scripts
     #[arg(long)]
     json: bool,
+    /// Use ASCII table output style
+    #[arg(long)]
+    ascii: bool,
 }
 
 /// `StatQueue.FIELD`: the column, its JSON name, and whether it is
@@ -611,7 +615,7 @@ async fn print_stats(args: &StatArgs, params: Vec<Json>) -> anyhow::Result<()> {
         .iter()
         .map(|f| f.2 && !args.single_line_header)
         .collect();
-    let table = TableOut::new("|", 2, sizes.to_vec());
+    let table = TableOut::new("|", 2, sizes.to_vec()).with_ascii(args.ascii);
     if args.single_line_header {
         let mut line = String::from("|");
         for (i, f) in FIELDS.iter().enumerate() {
@@ -622,7 +626,11 @@ async fn print_stats(args: &StatArgs, params: Vec<Json>) -> anyhow::Result<()> {
     } else {
         // The titles are centred only from the second field on: `centralize`
         // is filled in the loop that splits them, as the data's.
+        table.print_top_separator();
         table.print_lines(&titles, Some(&centre));
+        if !args.ascii {
+            table.print_separator();
+        }
     }
     for row in &rows {
         if !args.include_management && cell(row, "name").contains(MANAGEMENT_QUEUE) {
@@ -631,6 +639,7 @@ async fn print_stats(args: &StatArgs, params: Vec<Json>) -> anyhow::Result<()> {
         let columns: Vec<String> = FIELDS.iter().map(|f| cell(row, f.1)).collect();
         table.print(&columns, Some(&centre));
     }
+    table.print_bottom_separator();
     if count > i64::from(args.max_rows) {
         println!(
             "WARNING: the displayed queues are {}/{count}, set maxRows to display more queues.",
@@ -656,113 +665,4 @@ fn padding(value: &str, size: usize, max: i32) -> String {
         value.push(' ');
     }
     value
-}
-
-/// `TableOut`: columns of fixed width, long cells wrapped onto more lines
-/// (indented after the first), optionally centred.
-pub struct TableOut {
-    separator: &'static str,
-    indentation: usize,
-    sizes: Vec<usize>,
-}
-
-impl TableOut {
-    pub fn new(separator: &'static str, indentation: usize, sizes: Vec<usize>) -> Self {
-        Self {
-            separator,
-            indentation,
-            sizes,
-        }
-    }
-
-    pub fn print(&self, columns: &[String], centre: Option<&[bool]>) {
-        let split: Vec<Vec<String>> = columns
-            .iter()
-            .zip(&self.sizes)
-            .map(|(c, size)| self.split_line(c, *size))
-            .collect();
-        self.print_lines(&split, centre);
-    }
-
-    /// The lines of a row.
-    pub fn lines(&self, columns: &[String]) -> Vec<String> {
-        let split: Vec<Vec<String>> = columns
-            .iter()
-            .zip(&self.sizes)
-            .map(|(c, size)| self.split_line(c, *size))
-            .collect();
-        self.rendered(&split, None)
-    }
-
-    pub fn print_lines(&self, columns: &[Vec<String>], centre: Option<&[bool]>) {
-        for line in self.rendered(columns, centre) {
-            println!("{line}");
-        }
-    }
-
-    /// The lines of a row already split into them.
-    pub fn rendered(&self, columns: &[Vec<String>], centre: Option<&[bool]>) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut line_number = 0;
-        loop {
-            let mut more = false;
-            let mut out = String::from(self.separator);
-            for (column, cells) in columns.iter().enumerate() {
-                let text = cells.get(line_number).map(String::as_str).unwrap_or("");
-                let size = self.sizes[column];
-                let len = text.encode_utf16().count();
-                let mut cell = String::new();
-                if centre.is_some_and(|c| c[column]) && !text.is_empty() {
-                    cell.push_str(&" ".repeat(size.saturating_sub(len) / 2));
-                }
-                cell.push_str(text);
-                if line_number + 1 < cells.len() {
-                    more = true;
-                }
-                let mut cell_len = cell.encode_utf16().count();
-                while cell_len < size {
-                    cell.push(' ');
-                    cell_len += 1;
-                }
-                out.push_str(&cell);
-                out.push_str(self.separator);
-            }
-            lines.push(out);
-            line_number += 1;
-            if !more {
-                break;
-            }
-        }
-        lines
-    }
-
-    /// `splitLine`.
-    fn split_line(&self, column: &str, size: usize) -> Vec<String> {
-        let units: Vec<u16> = column.encode_utf16().collect();
-        let mut cells = Vec::new();
-        let mut position = 0;
-        while position < units.len() {
-            let indent = if position == 0 { 0 } else { self.indentation };
-            let take = size
-                .saturating_sub(indent)
-                .min(units.len() - position)
-                .max(1);
-            let text = String::from_utf16_lossy(&units[position..position + take]);
-            cells.push(format!("{}{text}", " ".repeat(indent)));
-            position += take;
-        }
-        cells
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TableOut;
-
-    #[test]
-    fn long_cells_wrap() {
-        let t = TableOut::new("|", 2, vec![5]);
-        assert_eq!(t.split_line("abcdefgh", 5), vec!["abcde", "  fgh"]);
-        assert_eq!(t.split_line("", 5), Vec::<String>::new());
-    }
 }

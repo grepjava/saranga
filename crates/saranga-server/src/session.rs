@@ -2119,8 +2119,12 @@ impl ServerSession {
                         for (r, mut queues) in routed.into_iter().flatten() {
                             if let Some(last) = queues.pop() {
                                 for q in queues {
-                                    q.add_counted(r.clone());
+                                    let mut r = r.clone();
+                                    crate::message::apply_redistribution_delivery_count(&q, &mut r);
+                                    q.add_counted(r);
                                 }
+                                let mut r = r;
+                                crate::message::apply_redistribution_delivery_count(&last, &mut r);
                                 last.add_counted(r);
                             }
                         }
@@ -2137,8 +2141,12 @@ impl ServerSession {
                     for (r, mut queues) in routed {
                         if let Some(last) = queues.pop() {
                             for q in queues {
-                                q.add(r.clone());
+                                let mut r = r.clone();
+                                crate::message::apply_redistribution_delivery_count(&q, &mut r);
+                                q.add(r);
                             }
+                            let mut r = r;
+                            crate::message::apply_redistribution_delivery_count(&last, &mut r);
                             last.add(r);
                         }
                     }
@@ -2176,7 +2184,11 @@ impl ServerSession {
                     for q in &queues {
                         q.ref_up(&r);
                     }
-                    t.sends.extend(queues.into_iter().map(|q| (q, r.clone())));
+                    t.sends.extend(queues.into_iter().map(|q| {
+                        let mut r = r.clone();
+                        crate::message::apply_redistribution_delivery_count(&q, &mut r);
+                        (q, r)
+                    }));
                 }
                 // The reaper may have rolled the transaction back since the
                 // send looked at it: what it added goes as the rollback's.
@@ -3685,6 +3697,21 @@ impl ServerSession {
             record,
         });
         Ok(())
+    }
+
+    /// Removes `id` from a duplicate-ID cache as part of `tx`
+    /// (`DuplicateIDCache.deleteFromCache(id, tx)`).
+    pub fn remove_duplicate_in(
+        &self,
+        tx: &TxRef,
+        cache: &crate::duplicate::CacheRef,
+        id: &[u8],
+    ) -> Result<bool> {
+        let mut t = transaction::lock(tx);
+        let mut c = crate::duplicate::lock(cache);
+        let (removed, persistent) = c.remove_in_tx(id, t.id).map_err(io_error)?;
+        t.persistent |= persistent;
+        Ok(removed)
     }
 
     /// `ServerSessionImpl.commit`: commits the current transaction (a

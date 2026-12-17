@@ -11,7 +11,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 DIST="${ARTEMIS_DIST:-$ROOT/reference/activemq-artemis/artemis-distribution/target/apache-artemis-$VERSION-bin/apache-artemis-$VERSION}"
 SARANGA="$ROOT/target/release/saranga"
 export MSYS_NO_PATHCONV=1

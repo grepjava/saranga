@@ -234,6 +234,75 @@ fn external_certificate() {
     assert!(login(&entries, &factory, &Callbacks::default()).is_err());
 }
 
+#[test]
+fn certificate_normalise_option() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("cert-users.properties"),
+        "alice = cn = \"Alice, Jr.\", ou = Test, o = Saranga\nops = /CN=.*,OU=Ops,O=Saranga/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cert-roles.properties"),
+        "amq = alice\nops = ops\n",
+    )
+    .unwrap();
+    let entries = config(
+        "activemq { org.apache.activemq.artemis.spi.core.security.jaas.TextFileCertificateLoginModule required normalise=true org.apache.activemq.jaas.textfiledn.user=\"cert-users.properties\" org.apache.activemq.jaas.textfiledn.role=\"cert-roles.properties\"; };",
+    );
+    let factory = ModuleFactory::new(Some(dir.path().to_path_buf()));
+    let peer = PeerCertificate {
+        subject_dn: r"CN=Alice\, Jr.,OU=Test,O=Saranga".to_owned(),
+        subject_dn_legacy: r#"CN="Alice, Jr.", OU=Test, O=Saranga"#.to_owned(),
+        san_uris: vec!["urn:role:admin".to_owned()],
+        der: Vec::new(),
+    };
+    let subject = login(
+        &entries,
+        &factory,
+        &Callbacks {
+            certificates: Some(std::slice::from_ref(&peer)),
+            ..Callbacks::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(subject.user(), Some("alice"));
+    assert_eq!(subject.roles().collect::<Vec<_>>(), vec!["amq"]);
+
+    let ops_peer = PeerCertificate {
+        subject_dn: "CN=bob,OU=Ops,O=Saranga".to_owned(),
+        subject_dn_legacy: "CN=bob, OU=Ops, O=Saranga".to_owned(),
+        san_uris: Vec::new(),
+        der: Vec::new(),
+    };
+    let subject = login(
+        &entries,
+        &factory,
+        &Callbacks {
+            certificates: Some(std::slice::from_ref(&ops_peer)),
+            ..Callbacks::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(subject.user(), Some("ops"));
+
+    // ExternalCertificateLoginModule with normalise=true selects subject_dn (RFC 2253).
+    let ext_entries = config(
+        "activemq { org.apache.activemq.artemis.spi.core.security.jaas.ExternalCertificateLoginModule required normalise=true sanUriRolePrefix=\"urn:role:\"; };",
+    );
+    let subject = login(
+        &ext_entries,
+        &factory,
+        &Callbacks {
+            certificates: Some(std::slice::from_ref(&peer)),
+            ..Callbacks::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(subject.user(), Some(r"CN=Alice\, Jr.,OU=Test,O=Saranga"));
+    assert_eq!(subject.roles().collect::<Vec<_>>(), vec!["admin"]);
+}
+
 const SCRAM_PROPS: &str =
     "org.apache.activemq.artemis.spi.core.security.jaas.SCRAMPropertiesLoginModule";
 const SCRAM: &str = "org.apache.activemq.artemis.spi.core.security.jaas.SCRAMLoginModule";

@@ -422,8 +422,7 @@ struct Shared {
     /// Replaced by `updateQueue`.
     config: RwLock<Arc<QueueConfig>>,
     /// The filter routing applies, with its text. `updateQueue` replaces
-    /// it without touching `config.filter_string`, which queue queries
-    /// report: Artemis's `setFilter` leaves the queue configuration alone.
+    /// both this and `config.filter_string` (`QueueImpl.setFilter`).
     filter: RwLock<(Option<String>, Option<FilterRef>)>,
     ids: Arc<IdGenerator>,
     /// For address settings and for moving messages to the dead-letter and
@@ -1570,6 +1569,13 @@ struct LargeTransfer {
     position: u64,
 }
 
+/// Outcome of [`Consumer::send`].
+enum SendResult {
+    Sent,
+    Failed,
+    ShortBody,
+}
+
 impl Consumer {
     fn new(reg: ConsumerRegistration) -> Self {
         Self {
@@ -1620,18 +1626,26 @@ impl Consumer {
         }
     }
 
-    /// Hands a message to the sink; a large one starts a transfer. False
-    /// when a large body could not be read: nothing was sent and the
-    /// consumer has [failed](Self::fail).
-    fn send(&mut self, message: &Arc<ServerMessage>, delivery_count: i32) -> bool {
+    /// Hands a message to the sink; a large one starts a transfer.
+    fn send(&mut self, message: &Arc<ServerMessage>, delivery_count: i32) -> SendResult {
         let id = self.reg.client_id;
         let body = match message.large() {
             Some(body) if message.native().is_some() || !self.reg.sink.supports_large() => {
                 match body.read_all() {
                     Ok(b) => Some(b),
+                    Err(e) if crate::large::is_short_body(&e) => {
+                        if !self.reg.browse_only {
+                            tracing::warn!(
+                                "AMQ111016: Stored body of large message {} is smaller than the body size recorded for it, so the message can never be delivered. Sending it to the Dead Letter Address. {e}",
+                                message.message_id()
+                            );
+                        }
+                        self.fail(message.message_id(), &e);
+                        return SendResult::ShortBody;
+                    }
                     Err(e) => {
                         self.fail(message.message_id(), &e);
-                        return false;
+                        return SendResult::Failed;
                     }
                 }
             }
@@ -1668,7 +1682,7 @@ impl Consumer {
                     Ok(r) => r,
                     Err(e) => {
                         self.fail(message.message_id(), &e);
-                        return false;
+                        return SendResult::Failed;
                     }
                 };
                 self.large = Some(LargeTransfer {
@@ -1685,7 +1699,7 @@ impl Consumer {
             self.reg.metrics.add_message(message.encode_size() as i64);
         }
         self.take_credits(size);
-        true
+        SendResult::Sent
     }
 
     /// Sends the next chunks of the large message while the consumer has
@@ -2553,7 +2567,9 @@ impl Actor {
     ) -> Option<Pending> {
         for (m, targets) in routed {
             for q in targets {
-                q.add(m.clone());
+                let mut r = m.clone();
+                message::apply_redistribution_delivery_count(&q, &mut r);
+                q.add(r);
             }
         }
         let mirrored = r.and_then(|r| self.queue().post_acknowledge_for(r, reason));
@@ -3315,11 +3331,31 @@ impl Actor {
             crate::transaction::persist_delivery_count(&self.queue(), &mut r);
         }
         let c = &mut self.consumers[index];
-        if !c.send(flagged.as_ref().unwrap_or(&r.message), r.delivery_count) {
-            // Held by the failed consumer until it is closed, then put back
-            // (`cancel`), never acknowledged unread.
-            c.delivering.push_back(r);
-            return true;
+        match c.send(flagged.as_ref().unwrap_or(&r.message), r.delivery_count) {
+            SendResult::Sent => {}
+            SendResult::Failed => {
+                // Held by the failed consumer until it is closed, then put back
+                // (`cancel`), never acknowledged unread.
+                c.delivering.push_back(r);
+                return true;
+            }
+            SendResult::ShortBody => {
+                // The stored body can never satisfy the recorded size: reject
+                // to DLA without pushing onto `c.delivering` so consumer
+                // teardown cannot return the message to the queue (ARTEMIS-6370).
+                if r.copy_for.is_some() {
+                    if let Some(orig) = self.messages.find(|q| q.message_id() == r.message_id()) {
+                        self.messages.remove(orig);
+                        r.copy_for = None;
+                        let s = self.queue().settings();
+                        self.send_to_dead_letter_address(r, &s);
+                    }
+                } else {
+                    let s = self.queue().settings();
+                    self.send_to_dead_letter_address(r, &s);
+                }
+                return true;
+            }
         }
         if c.large.is_some() && c.continue_large() {
             self.shared.tx.send(Cmd::ResumeLarge).ok();
@@ -3703,5 +3739,129 @@ mod tests {
         );
         assert_eq!(dispatch_wake(Some(100), true, 50), None);
         assert_eq!(dispatch_wake(None, false, 50), None);
+    }
+
+    /// ARTEMIS-6370: a large message whose stored body is shorter than its
+    /// recorded size disconnects the consumer and goes straight to the dead
+    /// letter address without returning to the queue in a retry loop.
+    #[tokio::test]
+    async fn short_large_body_dead_letters_and_disconnects_without_looping() {
+        use std::sync::atomic::AtomicBool;
+        struct NonLargeSink {
+            disconnected: Arc<AtomicBool>,
+        }
+        impl DeliverySink for NonLargeSink {
+            fn supports_large(&self) -> bool {
+                false
+            }
+            fn deliver(
+                &self,
+                _consumer_id: i64,
+                _message: &Arc<ServerMessage>,
+                _delivery_count: i32,
+            ) -> i64 {
+                panic!("truncated body must not be delivered");
+            }
+            fn deliver_large(
+                &self,
+                _consumer_id: i64,
+                _message: &ServerMessage,
+                _body_size: i64,
+                _delivery_count: i32,
+            ) -> i64 {
+                panic!("non-large sink");
+            }
+            fn deliver_continuation(
+                &self,
+                _consumer_id: i64,
+                _chunk: Vec<u8>,
+                _continues: bool,
+            ) -> i64 {
+                panic!("non-large sink");
+            }
+            fn chunk_size(&self) -> usize {
+                1024
+            }
+            fn disconnect(&self, _consumer_id: i64, _reason: &str) {
+                self.disconnected.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = saranga_config::BrokerConfig::parse(
+            r#"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+                 <persistence-enabled>true</persistence-enabled>
+                 <journal-pool-files>2</journal-pool-files>
+                 <journal-file-size>65536</journal-file-size>
+                 <address-settings><address-setting match="src">
+                   <dead-letter-address>DLA</dead-letter-address>
+                 </address-setting></address-settings>
+               </core></configuration>"#,
+        )
+        .unwrap();
+        let config = crate::BrokerConfig::from_file_config(
+            &file,
+            Arc::new(crate::postoffice::SelectorFilters),
+            dir.path(),
+        )
+        .unwrap();
+        let broker = crate::Broker::start(config).await.unwrap();
+        let po = broker.post_office();
+        let mut dla_spec = QueueSpec::new("DLA", "DLA");
+        dla_spec.auto_create_address = Some(true);
+        po.create_queue(dla_spec, false).unwrap();
+        let mut src_spec = QueueSpec::new("src", "src");
+        src_spec.auto_create_address = Some(true);
+        po.create_queue(src_spec, false).unwrap();
+
+        let src = po.queue("src").unwrap();
+        let dla = po.queue("DLA").unwrap();
+
+        let mut writer = broker.large_messages().create(500, true).unwrap();
+        writer.append(b"0123456789abcdef").unwrap();
+        let body = writer.finish().unwrap();
+        // Truncate the stored large message file on disk.
+        std::fs::write(body.path().unwrap(), b"0123").unwrap();
+
+        let msg = ServerMessage::new_large(
+            saranga_message::CoreMessage {
+                message_id: 500,
+                address: Some("src".into()),
+                durable: true,
+                ..Default::default()
+            },
+            body,
+        );
+        src.add(MessageRef::new(msg));
+
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reg = ConsumerRegistration {
+            id: 1,
+            client_id: 1,
+            sink: Arc::new(NonLargeSink {
+                disconnected: disconnected.clone(),
+            }),
+            filter: None,
+            priority: 0,
+            browse_only: false,
+            pre_acknowledge: false,
+            started: true,
+            metrics: Arc::new(ConsumerMetrics::default()),
+        };
+        assert_eq!(src.add_consumer(reg, -1), Admission::Added);
+        src.credits(1, -1);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && (!disconnected.load(Ordering::SeqCst) || dla.message_count() == 0)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(disconnected.load(Ordering::SeqCst), "consumer disconnected");
+        // Removing the failed consumer must NOT return the dead-lettered message to src.
+        src.remove_consumer(1, true).await;
+        assert_eq!(dla.message_count(), 1, "message moved to DLA");
+        assert_eq!(src.message_count(), 0, "message gone from src queue");
+        broker.stop().unwrap();
     }
 }

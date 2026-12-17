@@ -399,9 +399,16 @@ pub async fn load_messages(
                 t => t,
             };
             // setDeliveryCount also sets the persisted count.
+            let mut delivery_count = r.delivery_count;
+            if !queue.config().internal
+                && queue.settings().preserve_delivery_count_on_redistribution
+            {
+                delivery_count =
+                    delivery_count.max(message::redistribution_delivery_count(m.core()));
+            }
             queue.add(MessageRef {
                 message: m.clone(),
-                delivery_count: r.delivery_count,
+                delivery_count,
                 persisted_count: r.delivery_count,
                 scheduled_time,
                 paged: None,
@@ -442,6 +449,7 @@ pub async fn load_messages(
             m.durable_up();
             let mut r = MessageRef::new(m.clone());
             r.scheduled_time = message::scheduled_delivery_time(m.core());
+            message::apply_redistribution_delivery_count(q, &mut r);
             // In the store whatever its durability, as the references
             // loaded above: its acknowledgement deletes it there.
             r.stored = storage.pages_in_store();

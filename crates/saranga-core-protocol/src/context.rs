@@ -11,11 +11,12 @@ pub mod version {
     pub const ARTEMIS_2_28_0: i32 = 134;
     pub const ARTEMIS_2_29_0: i32 = 135;
     pub const ARTEMIS_2_37_0: i32 = 136;
+    pub const ARTEMIS_2_58_0: i32 = 137;
 
-    /// The version this implementation speaks (Artemis 2.57.0).
-    pub const CURRENT: i32 = ARTEMIS_2_37_0;
+    /// The version this implementation speaks (Artemis 2.58.0).
+    pub const CURRENT: i32 = ARTEMIS_2_58_0;
     /// `activemq.version.compatibleVersionList`.
-    pub const COMPATIBLE: std::ops::RangeInclusive<i32> = 121..=136;
+    pub const COMPATIBLE: std::ops::RangeInclusive<i32> = 121..=137;
 }
 
 /// Which side is decoding. A few packet types decode differently on the
@@ -83,5 +84,9 @@ impl Context {
 
     pub fn is_before_producer_metrics_changed(&self) -> bool {
         self.version < version::ARTEMIS_2_28_0
+    }
+
+    pub fn is_before_embed_wire_version_2(&self) -> bool {
+        self.version < version::ARTEMIS_2_58_0
     }
 }

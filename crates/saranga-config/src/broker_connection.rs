@@ -133,6 +133,7 @@ pub struct AmqpFederationAddressPolicy {
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
     pub properties: Vec<(String, String)>,
+    pub auto_create: Option<bool>,
     pub auto_delete: Option<bool>,
     pub auto_delete_delay: Option<i64>,
     pub auto_delete_message_count: Option<i64>,
@@ -156,6 +157,10 @@ pub struct AmqpFederationQueuePolicy {
     pub includes: Vec<AmqpQueueMatch>,
     pub excludes: Vec<AmqpQueueMatch>,
     pub properties: Vec<(String, String)>,
+    pub auto_create: Option<bool>,
+    pub auto_delete: Option<bool>,
+    pub auto_delete_delay: Option<i64>,
+    pub auto_delete_message_count: Option<i64>,
     pub include_federated: bool,
     pub priority_adjustment: Option<i32>,
     pub transformer: Option<TransformerConfig>,
@@ -315,6 +320,7 @@ impl AmqpFederationAddressPolicy {
             && same_set(&self.includes, &o.includes, PartialEq::eq)
             && same_set(&self.excludes, &o.excludes, PartialEq::eq)
             && same_set(&self.properties, &o.properties, PartialEq::eq)
+            && self.auto_create == o.auto_create
             && self.auto_delete == o.auto_delete
             && self.auto_delete_delay == o.auto_delete_delay
             && self.auto_delete_message_count == o.auto_delete_message_count
@@ -330,6 +336,10 @@ impl AmqpFederationQueuePolicy {
     fn same_as(&self, o: &Self) -> bool {
         self.include_federated == o.include_federated
             && self.name == o.name
+            && self.auto_create == o.auto_create
+            && self.auto_delete == o.auto_delete
+            && self.auto_delete_delay == o.auto_delete_delay
+            && self.auto_delete_message_count == o.auto_delete_message_count
             && same_set(&self.includes, &o.includes, PartialEq::eq)
             && same_set(&self.excludes, &o.excludes, PartialEq::eq)
             && same_set(&self.properties, &o.properties, PartialEq::eq)

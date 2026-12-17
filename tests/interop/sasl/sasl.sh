@@ -21,7 +21,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 HERE="$ROOT/tests/interop/sasl"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 DIST="${ARTEMIS_DIST:-$ROOT/reference/activemq-artemis/artemis-distribution/target/apache-artemis-$VERSION-bin/apache-artemis-$VERSION}"
 KIND="${1:-saranga}"; shift || true
 OFFSET="${OFFSET:-3000}"

@@ -1208,6 +1208,11 @@ fn address_settings_bean(s: &AddressSettings) -> Bean {
             s.prefetch_page_messages.unwrap_or(max_read_page_messages),
         )
         .v(
+            "preserveDeliveryCountOnRedistribution",
+            s.preserve_delivery_count_on_redistribution
+                .unwrap_or(A::DEFAULT_PRESERVE_DELIVERY_COUNT_ON_REDISTRIBUTION),
+        )
+        .v(
             "queuePrefetch",
             s.queue_prefetch.unwrap_or(A::DEFAULT_QUEUE_PREFETCH),
         )
@@ -1413,8 +1418,18 @@ fn cluster_bean(c: &ClusterConnectionConfiguration) -> Bean {
         .v("reconnectAttempts", c.reconnect_attempts)
         .v("retryInterval", c.retry_interval)
         .v("retryIntervalMultiplier", c.retry_interval_multiplier)
+        .v("scaleDownReaperGraceTicks", c.scale_down_reaper_grace_ticks)
+        .v(
+            "scaleDownReaperMaxAttempts",
+            c.scale_down_reaper_max_attempts,
+        )
+        .v("scaleDownReaperPeriod", c.scale_down_reaper_period)
         .n("staticConnectors", strings(&c.static_connectors))
         .v("topologyScannerAttempts", c.topology_scanner_attempts)
+        .v(
+            "treatDisconnectAsPermanent",
+            c.treat_disconnect_as_permanent,
+        )
 }
 
 /// `DivertConfiguration`: an unset `routing-name` is the random UUID the
@@ -2258,6 +2273,7 @@ fn transformer_node(t: &Option<TransformerConfig>) -> Option<Node> {
 fn federation_address_policy(p: &AmqpFederationAddressPolicy) -> Bean {
     Bean::new()
         .o("allowWildcardGroupings", p.allow_wildcard_groupings)
+        .o("autoCreate", p.auto_create)
         .o("autoDelete", p.auto_delete)
         .o("autoDeleteDelay", p.auto_delete_delay)
         .o("autoDeleteMessageCount", p.auto_delete_message_count)
@@ -2276,6 +2292,7 @@ fn federation_address_policy_hash(p: &AmqpFederationAddressPolicy) -> i32 {
         set_hash(&p.includes, |m| string_hash(m)),
         set_hash(&p.excludes, |m| string_hash(m)),
         string_map_hash(&p.properties),
+        bool_object_hash(p.auto_create),
         bool_object_hash(p.auto_delete),
         long_object_hash(p.auto_delete_delay),
         long_object_hash(p.auto_delete_message_count),
@@ -2288,6 +2305,10 @@ fn federation_address_policy_hash(p: &AmqpFederationAddressPolicy) -> i32 {
 
 fn federation_queue_policy(p: &AmqpFederationQueuePolicy) -> Bean {
     Bean::new()
+        .o("autoCreate", p.auto_create)
+        .o("autoDelete", p.auto_delete)
+        .o("autoDeleteDelay", p.auto_delete_delay)
+        .o("autoDeleteMessageCount", p.auto_delete_message_count)
         .n("excludes", queue_matches(&p.excludes, true))
         .v("includeFederated", p.include_federated)
         .n("includes", queue_matches(&p.includes, true))
@@ -2304,6 +2325,10 @@ fn federation_queue_policy_hash(p: &AmqpFederationQueuePolicy) -> i32 {
         set_hash(&p.includes, queue_match_hash),
         set_hash(&p.excludes, queue_match_hash),
         string_map_hash(&p.properties),
+        bool_object_hash(p.auto_create),
+        bool_object_hash(p.auto_delete),
+        long_object_hash(p.auto_delete_delay),
+        long_object_hash(p.auto_delete_message_count),
         p.priority_adjustment.unwrap_or(0),
         transformer_hash(p.transformer.as_ref()),
     ])

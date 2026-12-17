@@ -233,8 +233,16 @@ impl TypedProperties {
         if !r.not_null()? {
             return Ok(Self::default());
         }
-        let count = r.len("properties")?;
-        let mut entries = Vec::with_capacity(count.min(r.remaining()));
+        let raw_count = r.i32()?;
+        const MIN_PROPERTY_SIZE: usize = 5;
+        let max_possible = r.remaining() / MIN_PROPERTY_SIZE;
+        if raw_count < 0 || (raw_count as usize) > max_possible {
+            return Err(DecodeError::Invalid(format!(
+                "AMQ209006: Invalid property count: {raw_count}; max possible: {max_possible}"
+            )));
+        }
+        let count = raw_count as usize;
+        let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let key = r.simple_string()?;
             entries.push((key, PropertyValue::decode(r)?));
@@ -381,6 +389,48 @@ mod tests {
             let (written, sized) = size(&p);
             assert_eq!(written, sized);
         }
+    }
+
+    #[test]
+    fn decode_rejects_inflated_or_negative_property_count() {
+        // Inflated count (i32::MAX) with no payload must fail immediately without allocating.
+        let mut w = Writer::new();
+        w.u8(c::NOT_NULL).i32(i32::MAX);
+        let err = TypedProperties::decode(&mut Reader::new(w.as_slice())).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::Invalid(format!(
+                "AMQ209006: Invalid property count: {}; max possible: 0",
+                i32::MAX
+            ))
+        );
+
+        // Count one greater than what the remaining bytes can hold (5 bytes = 1 min property).
+        let mut w = Writer::new();
+        w.u8(c::NOT_NULL).i32(2).i32(0).u8(c::NULL);
+        let err = TypedProperties::decode(&mut Reader::new(w.as_slice())).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::Invalid("AMQ209006: Invalid property count: 2; max possible: 1".into())
+        );
+
+        // Negative property count is rejected with AMQ209006.
+        let mut w = Writer::new();
+        w.u8(c::NOT_NULL).i32(-1);
+        let err = TypedProperties::decode(&mut Reader::new(w.as_slice())).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::Invalid("AMQ209006: Invalid property count: -1; max possible: 0".into())
+        );
+
+        // Exactly one minimal property (4-byte empty key + 1-byte NULL type = 5 bytes) succeeds.
+        let mut w = Writer::new();
+        w.u8(c::NOT_NULL).i32(1).i32(0).u8(c::NULL);
+        let decoded = TypedProperties::decode(&mut Reader::new(w.as_slice())).unwrap();
+        assert_eq!(
+            decoded.entries(),
+            &[(SimpleString::from(""), PropertyValue::Null)]
+        );
     }
 }
 

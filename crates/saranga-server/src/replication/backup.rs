@@ -1026,6 +1026,12 @@ impl PagedAddress for saranga_core_protocol::packets::replication::ReplicationPa
                 message: PersistedMessage::AmqpV3 { record: r, .. },
                 ..
             } => r.address.clone().map(|a| a.to_string_lossy()),
+            PagedMessageBody::Persisted {
+                message:
+                    PersistedMessage::AmqpV4 { metadata, .. }
+                    | PersistedMessage::AmqpLargeV2 { metadata, .. },
+                ..
+            } => PersistedMessage::amqp_metadata_address(metadata).map(|a| a.to_string_lossy()),
             _ => None,
         }
     }
@@ -1592,5 +1598,57 @@ mod tests {
         let mut e = Endpoint::new(cfg.clone(), synced);
         assert!(is_exception(e.handle(add(1))));
         assert!(e.failed.is_some());
+    }
+
+    #[test]
+    fn paged_message_address_reads_amqp_v4_and_large_v2() {
+        use saranga_core_protocol::packets::cluster_types::{MapValue, PersistedMap};
+        use saranga_core_protocol::packets::replication::{
+            PagedMessage, PagedMessageBody, PersistedMessage, ReplicationPageWriteMessage,
+        };
+        let mut meta = PersistedMap::default();
+        // AMQPMessageMetadataPersister.KEY_ADDRESS = 6
+        meta.entries.push((
+            6,
+            MapValue::ByteArray(
+                saranga_buffer::SimpleString::from("orders")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ));
+
+        let v4 = ReplicationPageWriteMessage {
+            page_number: 1,
+            address: None,
+            paged_message: PagedMessage {
+                transaction_id: -1,
+                message: PagedMessageBody::Persisted {
+                    large_type: 0,
+                    message: PersistedMessage::AmqpV4 {
+                        metadata: meta.clone(),
+                        data: vec![],
+                    },
+                },
+                queue_ids: vec![1],
+            },
+        };
+        assert_eq!(v4.paged_message_address().as_deref(), Some("orders"));
+
+        let large_v2 = ReplicationPageWriteMessage {
+            page_number: 1,
+            address: None,
+            paged_message: PagedMessage {
+                transaction_id: -1,
+                message: PagedMessageBody::Persisted {
+                    large_type: 1,
+                    message: PersistedMessage::AmqpLargeV2 {
+                        metadata: meta,
+                        saved_encoding: vec![],
+                    },
+                },
+                queue_ids: vec![1],
+            },
+        };
+        assert_eq!(large_v2.paged_message_address().as_deref(), Some("orders"));
     }
 }

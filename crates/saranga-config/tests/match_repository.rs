@@ -111,12 +111,19 @@ fn dollar_matching() {
 }
 
 #[test]
-fn any_words_alone_matches_everything_on_one_line() {
-    let m = Match::new("#", &WildcardConfiguration::default());
-    assert!(m.matches(""));
-    assert!(m.matches("a.b.c"));
-    // Java's `.*` does not cross line terminators.
-    assert!(!m.matches("a\nb"));
+fn any_words_matches_line_terminators_dotall() {
+    let wc = WildcardConfiguration::default();
+    let everything = Match::new("#", &wc);
+    assert!(everything.matches(""));
+    assert!(everything.matches("a.b.c"));
+    let prefix = Match::new("a.#", &wc);
+    for sep in ['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'] {
+        let input = format!("a.b{sep}c");
+        assert!(everything.matches(&input), "failed for {sep:?}");
+        assert!(prefix.matches(&input), "failed for {sep:?}");
+    }
+    assert!(prefix.matches("a.\n"));
+    assert!(prefix.matches("a.\r"));
 }
 
 #[test]

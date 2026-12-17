@@ -6,21 +6,14 @@ use std::io::{self, Write};
 
 use saranga_server::storage::{GenericRow, Tables, ids};
 use saranga_storage::describe::describe_body;
-
-use crate::client::queue::TableOut;
+use saranga_storage::ids::record_type_name;
+use saranga_storage::table::TableOut;
 
 fn banner(out: &mut dyn Write, title: &str) -> io::Result<()> {
     writeln!(out)?;
     writeln!(out, "********************************************")?;
     writeln!(out, "{title}")?;
     writeln!(out, "********************************************")
-}
-
-/// `TableOut`'s border: its left end, the joins of the columns, its right end.
-fn border(out: &mut dyn Write, sizes: &[usize], ends: [char; 3]) -> io::Result<()> {
-    let columns: Vec<String> = sizes.iter().map(|&n| "\u{2500}".repeat(n)).collect();
-    let [left, join, right] = ends;
-    writeln!(out, "{left}{}{right}", columns.join(&join.to_string()))
 }
 
 /// A table of these column widths and its rows, and how many there were.
@@ -30,25 +23,22 @@ fn table(
     header: &[&[&str]],
     rows: impl Iterator<Item = Vec<String>>,
     total: &str,
+    ascii: bool,
 ) -> io::Result<()> {
-    let t = TableOut::new("\u{2502}", 2, sizes.to_vec());
+    let t = TableOut::new("|", 2, sizes.to_vec()).with_ascii(ascii);
     let header: Vec<Vec<String>> = header
         .iter()
         .map(|lines| lines.iter().map(|&l| l.to_owned()).collect())
         .collect();
-    border(out, sizes, ['\u{250c}', '\u{252c}', '\u{2510}'])?;
-    for line in t.rendered(&header, None) {
-        writeln!(out, "{line}")?;
-    }
-    border(out, sizes, ['\u{251c}', '\u{253c}', '\u{2524}'])?;
+    t.write_top_separator(out)?;
+    t.write_split(out, &header, None)?;
+    t.write_separator(out)?;
     let mut count = 0;
     for row in rows {
-        for line in t.lines(&row) {
-            writeln!(out, "{line}")?;
-        }
+        t.write_row(out, &row, None)?;
         count += 1;
     }
-    border(out, sizes, ['\u{2514}', '\u{2534}', '\u{2518}'])?;
+    t.write_bottom_separator(out)?;
     writeln!(out, "{total}: {count}")?;
     writeln!(out)
 }
@@ -66,16 +56,6 @@ fn queue_types(multicast: bool, anycast: bool) -> &'static str {
     }
 }
 
-/// `JournalRecordIds.recordTypeName`.
-fn record_type_name(t: u8) -> String {
-    let name = ids::ALL.iter().find(|(id, _)| *id == t).map(|(_, n)| *n);
-    match name {
-        Some("MQTT_PACKET_ID_CORRELATION") => "MQTT_CORRELATION".to_owned(),
-        Some(name) => name.replace("_RECORD", ""),
-        None => "UNKNOWN".to_owned(),
-    }
-}
-
 /// `Message.toString`, out of the journal's description of its record.
 fn message_text(described: String) -> String {
     match described.split_once(";msg=") {
@@ -84,7 +64,7 @@ fn message_text(described: String) -> String {
     }
 }
 
-fn generic(out: &mut dyn Write, rows: &[GenericRow], safe: bool) -> io::Result<()> {
+fn generic(out: &mut dyn Write, rows: &[GenericRow], safe: bool, ascii: bool) -> io::Result<()> {
     table(
         out,
         &[10, 26, 130],
@@ -102,11 +82,12 @@ fn generic(out: &mut dyn Write, rows: &[GenericRow], safe: bool) -> io::Result<(
             ]
         }),
         "Total generic data records",
+        ascii,
     )
 }
 
 /// `describeDatabase`.
-pub fn print(out: &mut dyn Write, tables: &Tables, safe: bool) -> io::Result<()> {
+pub fn print(out: &mut dyn Write, tables: &Tables, safe: bool, ascii: bool) -> io::Result<()> {
     banner(out, "A D D R E S S E S")?;
     table(
         out,
@@ -121,6 +102,7 @@ pub fn print(out: &mut dyn Write, tables: &Tables, safe: bool) -> io::Result<()>
             ]
         }),
         "Total addresses",
+        ascii,
     )?;
 
     banner(out, "Q U E U E S")?;
@@ -146,6 +128,7 @@ pub fn print(out: &mut dyn Write, tables: &Tables, safe: bool) -> io::Result<()>
             ]
         }),
         "Total queues",
+        ascii,
     )?;
 
     if !tables.prepared.is_empty() {
@@ -159,13 +142,14 @@ pub fn print(out: &mut dyn Write, tables: &Tables, safe: bool) -> io::Result<()>
                 vec![tx.to_string(), text]
             }),
             "Total prepared transactions",
+            ascii,
         )?;
     }
 
     banner(out, "C O N F I G   D A T A")?;
-    generic(out, &tables.config, safe)?;
+    generic(out, &tables.config, safe, ascii)?;
     banner(out, "B R O K E R   D A T A")?;
-    generic(out, &tables.broker, safe)?;
+    generic(out, &tables.broker, safe, ascii)?;
 
     banner(out, "M E S S A G E S")?;
     let mut queues: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -207,5 +191,6 @@ pub fn print(out: &mut dyn Write, tables: &Tables, safe: bool) -> io::Result<()>
             vec![id, m.memory_estimate.to_string(), on, text]
         }),
         "Total messages",
+        ascii,
     )
 }

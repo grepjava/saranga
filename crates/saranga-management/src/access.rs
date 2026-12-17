@@ -158,29 +158,9 @@ impl AccessList {
         Ok(())
     }
 
-    /// `createDefaultList`: what applies without `management.xml`.
+    /// `createDefaultList`: what applies without `management.xml` (denies all).
     pub fn default_list() -> Self {
-        let mut l = Self::empty();
-        let r = |roles: &[&str]| roles.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let fixed = "the default list's keys are valid patterns";
-        l.add_allow("hawtio", Some("type=*")).expect(fixed);
-        let d = "org.apache.activemq.artemis";
-        for (method, roles) in [
-            ("list*", &["view", "update", "amq"][..]),
-            ("get*", &["view", "update", "amq"]),
-            ("is*", &["view", "update", "amq"]),
-            ("set*", &["update", "amq"]),
-            ("*", &["amq"]),
-        ] {
-            l.add_role_access(d, None, method, &r(roles)).expect(fixed);
-        }
-        l.default_access
-            .add("list*", &r(&["view", "update", "amq"]));
-        l.default_access.add("get*", &r(&["view", "update", "amq"]));
-        l.default_access.add("is*", &r(&["view", "update", "amq"]));
-        l.default_access.add("set*", &r(&["update", "amq"]));
-        l.default_access.add("*", &r(&["amq"]));
-        l
+        Self::empty()
     }
 
     /// `management.xml`'s `<authorisation>` (`ManagementContextDTO`), or
@@ -346,6 +326,22 @@ mod tests {
         assert!(l.can_invoke(&roles(&["update"]), &queue, "setX"));
         let hawtio = ObjectName::parse("hawtio:type=x").unwrap();
         assert!(l.can_invoke(&[], &hawtio, "anything"));
+    }
+
+    #[test]
+    fn default_list_denies_all() {
+        let l = AccessList::default_list();
+        let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let broker = ObjectName::parse("org.apache.activemq.artemis:broker=\"b\"").unwrap();
+        let hawtio = ObjectName::parse("hawtio:type=security").unwrap();
+        assert!(!l.allowed(&hawtio));
+        assert!(!l.can_invoke(&roles(&["amq"]), &broker, "getVersion"));
+        assert!(!l.can_invoke(&roles(&["amq"]), &hawtio, "canInvoke"));
+        // Missing <authorisation> falls back to default_list (empty).
+        let empty =
+            AccessList::parse(r#"<management-context xmlns="http://activemq.apache.org/schema"/>"#)
+                .unwrap();
+        assert!(!empty.can_invoke(&roles(&["amq"]), &broker, "getVersion"));
     }
 
     /// A key is a regular expression (`*` standing for `.*`), as

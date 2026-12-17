@@ -1074,6 +1074,33 @@ impl Broker {
                     notifications::security_violation(&po, v);
                 }
             }));
+            let weak = Arc::downgrade(&broker);
+            let rt = tokio::runtime::Handle::current();
+            store.on_reauthentication_failure(Arc::new(move |user, connection_id| {
+                let Some(broker) = weak.upgrade() else {
+                    return;
+                };
+                let user = user.map(str::to_owned);
+                let connection_id = connection_id.to_owned();
+                tracing::debug!(
+                    "Closing connection {} because the credentials for user {} could no longer be validated",
+                    connection_id,
+                    user.as_deref().unwrap_or("null")
+                );
+                // Close asynchronously so the security exception that triggered
+                // this can still be sent back to the client first.
+                rt.spawn(async move {
+                    if let Some(conn) = broker.registry().connection(&connection_id) {
+                        conn.fail_with(BrokerError::new(
+                            saranga_core_protocol::ErrorType::SecurityException,
+                            format!(
+                                "AMQ229265: Connection closed because the credentials for user {} could no longer be validated",
+                                user.as_deref().unwrap_or("null")
+                            ),
+                        ));
+                    }
+                });
+            }));
         }
         // `ConnectionRouterManager.deploy`.
         broker

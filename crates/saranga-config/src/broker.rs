@@ -272,10 +272,19 @@ impl fmt::Display for Warning {
             Self::JmsKeyMissing { element } => {
                 write!(f, "Configuration missing jms key <{element}>")
             }
-            Self::Deprecated { name, alternative } => write!(
-                f,
-                "AMQ221038: Configuration option '{name}' is deprecated and will be removed in a future version. Use '{alternative}' instead. Consult the manual for details."
-            ),
+            Self::Deprecated { name, alternative } => {
+                if alternative.is_empty() {
+                    write!(
+                        f,
+                        "AMQ224173: Configuration option '{name}' is deprecated and will be removed in a future version. Consult the manual for details."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "AMQ221038: Configuration option '{name}' is deprecated and will be removed in a future version. Use '{alternative}' instead. Consult the manual for details."
+                    )
+                }
+            }
             Self::ConnectorRefNotFound {
                 connector,
                 cluster_connection,
@@ -741,6 +750,10 @@ pub struct ClusterConnectionConfig {
     pub notification_interval: i64,
     pub notification_attempts: i32,
     pub topology_scanner_attempts: i32,
+    pub scale_down_reaper_period: i64,
+    pub scale_down_reaper_grace_ticks: i32,
+    pub scale_down_reaper_max_attempts: i32,
+    pub treat_disconnect_as_permanent: bool,
     /// `static-connectors`: connector names, in order.
     pub static_connectors: Vec<String>,
     /// `compositeMembers`: a `<cluster-connection-uri>`'s
@@ -777,6 +790,10 @@ impl ClusterConnectionConfig {
             notification_interval: 1000,
             notification_attempts: 2,
             topology_scanner_attempts: 30,
+            scale_down_reaper_period: 1000,
+            scale_down_reaper_grace_ticks: 10,
+            scale_down_reaper_max_attempts: 30,
+            treat_disconnect_as_permanent: true,
             static_connectors: Vec::new(),
             static_members: Vec::new(),
             allow_direct_connections_only: false,
@@ -1104,7 +1121,7 @@ impl BrokerConfig {
         let text = crate::xinclude::expand(&text, None, &lookup)?;
         let text = crate::substitute::replace_in_document(&text, &lookup)?;
         crate::parser::validate_document(&text, validation)?;
-        crate::parser::parse_document(&text)
+        crate::parser::parse_document_with(&text, validation == crate::Validation::Reload)
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
@@ -1246,7 +1263,8 @@ impl Default for BrokerConfig {
             message_counter_max_day_history: 10,
             management_message_rbac: false,
             management_rbac_prefix: "mops".to_owned(),
-            view_permission_method_match_pattern: "^(get|is|count|list|browse|query).*$".to_owned(),
+            view_permission_method_match_pattern: "^(get|is|count|list|browse|query|canInvoke).*$"
+                .to_owned(),
             internal_naming_prefix: "$.artemis.internal.".to_owned(),
             mqtt_session_scan_interval: 5000,
             mqtt_session_state_persistence_timeout: 5000,

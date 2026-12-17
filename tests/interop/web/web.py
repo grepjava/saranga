@@ -254,12 +254,12 @@ ADDRESS = 'org.apache.activemq.artemis:broker="0.0.0.0",component=addresses,addr
 
 
 def t_read():
-    assert value("/read/" + q(BROKER) + "/Version") == "2.57.0"
+    assert value("/read/" + q(BROKER) + "/Version") == "2.58.0"
     assert value("/read/" + q(BROKER) + "/Name") == "0.0.0.0"
     v = value("/read/" + q(BROKER) + "/Version,Started")
-    assert v == {"Version": "2.57.0", "Started": True}, v
+    assert v == {"Version": "2.58.0", "Started": True}, v
     v = value("/read/" + q(BROKER))
-    assert v["Version"] == "2.57.0" and v["Started"] is True and "ConnectionCount" in v, list(v)[:10]
+    assert v["Version"] == "2.58.0" and v["Started"] is True and "ConnectionCount" in v, list(v)[:10]
 
 
 def t_exec_and_search():
@@ -361,7 +361,7 @@ def rest(path, auth=SARANGA_AUTH, body=None):
 
 
 def t_rest():
-    assert rest("/broker/attributes/Version")[::2] == (200, "2.57.0")
+    assert rest("/broker/attributes/Version")[::2] == (200, "2.58.0")
     assert rest("/queues/web.q/attributes/MessageCount")[::2] == (200, 1)
     assert rest("/addresses/web.a/attributes/QueueNames")[::2] == (200, ["web.q"])
     assert rest("/queues/web.q/operations/countMessages", body=["color='red'"])[::2] == (200, 1)

@@ -38,6 +38,9 @@ pub struct PerfArgs {
     /// Show latencies at interval on output. Default: disabled.
     #[arg(long = "show-latency")]
     show_latency: bool,
+    /// Use ASCII table output style. Default: disabled.
+    #[arg(long)]
+    ascii: bool,
     /// Report file name. Default: none.
     #[arg(long = "json")]
     report_file: Option<String>,
@@ -114,7 +117,8 @@ pub struct SendArgs {
 /// The consumer options of `perf consumer` and `perf client`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ReceiveArgs {
-    /// Individually acknowledge each message received. Default: disabled.
+    /// Consume in transactions, committing every --commit-interval messages,
+    /// or every message without it. Default: disabled.
     #[arg(long = "tx")]
     transaction: bool,
     /// Create shared subscription. Default: 0.
@@ -396,7 +400,7 @@ async fn collect(
         }
         statistics.sample_metrics(timing.warming_up);
         let mut out = String::new();
-        statistics.out_at_interval(timing.warming_up, &mut out, perf.show_latency)?;
+        statistics.out_at_interval(timing.warming_up, &mut out, perf.show_latency, perf.ascii)?;
         if !perf.silent() {
             println!("{out}");
         }
@@ -423,7 +427,7 @@ fn summary(
 ) -> anyhow::Result<()> {
     statistics.sample_metrics(warming_up);
     let mut out = String::new();
-    statistics.out_summary(&mut out)?;
+    statistics.out_summary(&mut out, perf.ascii)?;
     if !perf.silent() {
         println!("{out}");
     }
@@ -469,6 +473,7 @@ async fn consumer(mut a: ConsumerArgs) -> anyhow::Result<()> {
     let destinations = a.perf.destinations(&factory).await?;
     let config = ConsumerConfig {
         transacted: a.receive.transaction,
+        commit_interval: a.perf.commit_interval,
         // A negative count of shared subscriptions is none (`> 0`).
         shared: usize::try_from(a.receive.shared).unwrap_or(0),
         durable: a.receive.durable,
@@ -542,6 +547,7 @@ async fn client(mut a: ClientArgs) -> anyhow::Result<()> {
     };
     let consumer_config = ConsumerConfig {
         transacted: a.receive.transaction,
+        commit_interval: a.perf.commit_interval,
         // A negative count of shared subscriptions is none (`> 0`).
         shared: usize::try_from(a.receive.shared).unwrap_or(0),
         durable: a.receive.durable,

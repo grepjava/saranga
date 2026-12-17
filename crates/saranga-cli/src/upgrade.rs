@@ -246,6 +246,8 @@ pub fn run(args: &UpgradeArgs) -> anyhow::Result<()> {
         |line| Some(replace_bootstrap_line(line)),
     )?;
     remove_wars(&bootstrap)?;
+    upgrade_jolokia_access(&etc, &tmp, &etc_bkp)?;
+    upgrade_management(&etc, &tmp, &etc_bkp)?;
     upgrade_logging(&etc, &etc_bkp)?;
 
     println!();
@@ -571,6 +573,160 @@ fn remove_wars(bootstrap: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `<commands>` block restricting the Jolokia commands available to the
+/// web console.
+const JOLOKIA_ACCESS_COMMANDS_LINES: &[&str] = &[
+    "    <commands>",
+    "        <command>read</command>",
+    "        <command>write</command>",
+    "        <command>exec</command>",
+    "        <command>list</command>",
+    "        <command>version</command>",
+    "        <command>search</command>",
+    "    </commands>",
+];
+
+const MANAGEMENT_HAWTIO_ALLOWLIST_ENTRY: &str = r#"<entry domain="hawtio"/>"#;
+const MANAGEMENT_ROLE_ACCESS: &str = "<role-access>";
+const MANAGEMENT_ROLE_ACCESS_CLOSED: &str = "</role-access>";
+const MANAGEMENT_HAWTIO_MATCH: &str = r#"<match domain="hawtio""#;
+
+/// `upgradeJolokiaAccess`: adds the `<commands>` block to
+/// `etc/jolokia-access.xml` when it is absent.
+fn upgrade_jolokia_access(etc: &Path, tmp: &Path, bkp_folder: &Path) -> anyhow::Result<()> {
+    let jolokia_access = etc.join("jolokia-access.xml");
+    if !jolokia_access.exists() {
+        println!(
+            "{} does not exist. Jolokia commands will not be restricted. Compare your configuration against a newly created instance.",
+            jolokia_access.display()
+        );
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(&jolokia_access)
+        .with_context(|| format!("reading {}", jolokia_access.display()))?;
+    if content.lines().any(|l| l.trim().starts_with("<commands>")) {
+        return Ok(());
+    }
+
+    let jolokia_tmp = tmp.join("jolokia-access.xml");
+    let jolokia_bkp = bkp_folder.join("jolokia-access.xml");
+    std::fs::copy(&jolokia_access, &jolokia_tmp)
+        .with_context(|| format!("copying {}", jolokia_access.display()))?;
+    let commands = JOLOKIA_ACCESS_COMMANDS_LINES.join(LINE_SEPARATOR);
+    do_upgrade(&jolokia_tmp, &jolokia_access, &jolokia_bkp, |line| {
+        if line.trim() == "<restrict>" {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            Some(format!(
+                "{indent}<restrict>{LINE_SEPARATOR}{LINE_SEPARATOR}{commands}"
+            ))
+        } else {
+            Some(line.to_owned())
+        }
+    })
+}
+
+/// `upgradeManagement`: replaces the blanket `hawtio` allowlist entry in
+/// `etc/management.xml` with a `role-access` entry for `canInvoke*` on
+/// `ArtemisJMXSecurity`.
+fn upgrade_management(etc: &Path, tmp: &Path, bkp_folder: &Path) -> anyhow::Result<()> {
+    let management = etc.join("management.xml");
+    if !management.exists() {
+        println!(
+            "{} does not exist. Skipping management.xml updates.",
+            management.display()
+        );
+        return Ok(());
+    }
+
+    let mut allow_list_entry = false;
+    let mut role_access = false;
+    let mut saw_role_access = false;
+    let mut hawtio_match = false;
+    let mut roles: Vec<String> = Vec::new();
+    let mut in_comment = false;
+
+    let content = std::fs::read_to_string(&management)
+        .with_context(|| format!("reading {}", management.display()))?;
+    for raw in content.lines() {
+        let line = raw.trim();
+        let commented = in_comment || line.starts_with("<!--");
+        if line.contains("<!--") && !line.contains("-->") {
+            in_comment = true;
+        } else if line.contains("-->") {
+            in_comment = false;
+        }
+        if commented {
+            continue;
+        }
+
+        if line == MANAGEMENT_HAWTIO_ALLOWLIST_ENTRY {
+            allow_list_entry = true;
+        } else if line == MANAGEMENT_ROLE_ACCESS {
+            role_access = true;
+            saw_role_access = true;
+        } else if line == MANAGEMENT_ROLE_ACCESS_CLOSED {
+            role_access = false;
+        } else if line.starts_with(MANAGEMENT_HAWTIO_MATCH) {
+            hawtio_match = true;
+        }
+
+        if role_access && let Some(roles_on_line) = roles_from(line) {
+            for role in roles_on_line.split(',') {
+                let r = role.trim();
+                if !roles.iter().any(|existing| existing == r) {
+                    roles.push(r.to_owned());
+                }
+            }
+        }
+    }
+
+    let add_match = saw_role_access && !hawtio_match && !roles.is_empty();
+    let remove_entry = allow_list_entry;
+
+    if !add_match && !remove_entry {
+        return Ok(());
+    }
+
+    if remove_entry && !add_match {
+        println!(
+            "Could not determine the roles to use for the ArtemisJMXSecurity MBean in {}. Add the role-access entry manually, otherwise the web console will not be able to determine the permissions of its users.",
+            management.display()
+        );
+    }
+
+    let match_block = add_match.then(|| {
+        let joined = roles.join(",");
+        format!(
+            "         <match domain=\"hawtio\" key=\"name=ArtemisJMXSecurity\">{LINE_SEPARATOR}            <access method=\"canInvoke*\" roles=\"{joined}\"/>{LINE_SEPARATOR}         </match>"
+        )
+    });
+
+    let management_tmp = tmp.join("management.xml");
+    let management_bkp = bkp_folder.join("management.xml");
+    std::fs::copy(&management, &management_tmp)
+        .with_context(|| format!("copying {}", management.display()))?;
+    do_upgrade(&management_tmp, &management, &management_bkp, |line| {
+        let trimmed = line.trim();
+        if remove_entry && trimmed == MANAGEMENT_HAWTIO_ALLOWLIST_ENTRY {
+            return None;
+        }
+        if let Some(block) = &match_block
+            && trimmed == MANAGEMENT_ROLE_ACCESS
+        {
+            return Some(format!("{line}{LINE_SEPARATOR}{block}"));
+        }
+        Some(line.to_owned())
+    })
+}
+
+/// The value of the `roles="..."` attribute on a line, if present.
+fn roles_from(line: &str) -> Option<&str> {
+    let attr = "roles=\"";
+    let start = line.find(attr)? + attr.len();
+    let end = line[start..].find('"')?;
+    (end > 0).then_some(&line[start..start + end])
+}
+
 /// `upgradeLogging`: an old `logging.properties` replaced by
 /// `log4j2.properties`, and `log4j2-utility.properties` added if missing.
 fn upgrade_logging(etc: &Path, etc_bkp: &Path) -> anyhow::Result<()> {
@@ -601,7 +757,10 @@ fn upgrade_logging(etc: &Path, etc_bkp: &Path) -> anyhow::Result<()> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{parse_new_line, parse_original_args, path_from_file, replace_bootstrap_line};
+    use super::{
+        parse_new_line, parse_original_args, path_from_file, replace_bootstrap_line,
+        upgrade_jolokia_access, upgrade_management,
+    };
 
     /// A path ending in a multi-byte character is cut by characters, as
     /// Java's `substring` cuts it, not by bytes (which panicked).
@@ -671,5 +830,101 @@ mod tests {
             ),
             "    JAVA_ARGS=\"-Xms512M -Xmx4G -Dy=2 \""
         );
+    }
+
+    #[test]
+    fn upgrade_management_merges_roles_and_skips_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        let tmp = dir.path().join("tmp");
+        let bkp = dir.path().join("bkp");
+        for d in [&etc, &tmp, &bkp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let management = etc.join("management.xml");
+        std::fs::write(
+            &management,
+            r#"<management-context xmlns="http://activemq.apache.org/schema">
+   <authorisation>
+      <allowlist>
+         <entry domain="hawtio"/>
+      </allowlist>
+      <default-access>
+         <access method="list*" roles="amq"/>
+      </default-access>
+      <role-access>
+         <match domain="org.apache.activemq.artemis" key="*">
+            <access method="list*" roles="admin"/>
+         </match>
+         <match domain="org.apache.activemq.artemis" key="*">
+            <access method="list*" roles="user1, user2"/>
+         </match>
+         <!--
+         <match domain="org.apache.activemq.artemis" key="subcomponent=queues">
+            <access method="list*" roles="commented-role"/>
+         </match>
+         -->
+      </role-access>
+   </authorisation>
+</management-context>
+"#,
+        )
+        .unwrap();
+
+        upgrade_management(&etc, &tmp, &bkp).unwrap();
+        assert!(bkp.join("management.xml").exists());
+        let lines: Vec<String> = std::fs::read_to_string(&management)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .collect();
+        assert!(!lines.iter().any(|l| l == r#"<entry domain="hawtio"/>"#));
+        let idx = lines
+            .iter()
+            .position(|l| l == r#"<match domain="hawtio" key="name=ArtemisJMXSecurity">"#)
+            .expect("hawtio match block");
+        assert!(
+            lines[idx + 1].contains(r#"roles="admin,user1,user2""#),
+            "{}",
+            lines[idx + 1]
+        );
+        assert!(!lines[idx + 1].contains("commented-role"));
+
+        // Running again is a no-op (does not duplicate the match block).
+        let before = std::fs::read_to_string(&management).unwrap();
+        upgrade_management(&etc, &tmp, &bkp).unwrap();
+        assert_eq!(std::fs::read_to_string(&management).unwrap(), before);
+    }
+
+    #[test]
+    fn upgrade_jolokia_access_adds_commands_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        let tmp = dir.path().join("tmp");
+        let bkp = dir.path().join("bkp");
+        for d in [&etc, &tmp, &bkp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let jolokia = etc.join("jolokia-access.xml");
+        std::fs::write(
+            &jolokia,
+            "<restrict>\n\n    <cors>\n        <allow-origin>*://localhost*</allow-origin>\n    </cors>\n</restrict>\n",
+        )
+        .unwrap();
+
+        upgrade_jolokia_access(&etc, &tmp, &bkp).unwrap();
+        assert!(bkp.join("jolokia-access.xml").exists());
+        let after = std::fs::read_to_string(&jolokia).unwrap();
+        assert!(after.contains("<commands>"), "{after}");
+        assert!(after.contains("<command>read</command>"), "{after}");
+        assert!(after.contains("<command>search</command>"), "{after}");
+        assert!(
+            after.contains("<allow-origin>*://localhost*</allow-origin>"),
+            "{after}"
+        );
+
+        // Second run is a no-op.
+        upgrade_jolokia_access(&etc, &tmp, &bkp).unwrap();
+        assert_eq!(std::fs::read_to_string(&jolokia).unwrap(), after);
     }
 }

@@ -64,7 +64,8 @@ mod session;
 pub mod uuid;
 
 pub use connection::{
-    Connection, ConnectionOptions, Connector, FailoverEvent, Locator, TopologyEvent, TopologyHook,
+    Connection, ConnectionLoadBalancingPolicy, ConnectionOptions, Connector, FailoverEvent,
+    Locator, TopologyEvent, TopologyHook,
 };
 pub use consumer::{Consumer, ConsumerOptions, Delivery, FORCED_DELIVERY_MESSAGE};
 pub use error::{Error, ErrorType, Result};

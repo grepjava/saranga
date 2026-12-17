@@ -2258,6 +2258,13 @@ impl PagingStore {
         self.page_path(st, page).is_some_and(|p| p.exists())
     }
 
+    /// `PagingStoreImpl.checkPageFileExists`: true only when the page file
+    /// exists and has data (`size() > 0`).
+    fn page_has_data(&self, st: &StoreState, page: i64) -> bool {
+        self.page_path(st, page)
+            .is_some_and(|p| p.metadata().is_ok_and(|m| m.len() > 0))
+    }
+
     // ------------------------------------------------------- subscriptions
 
     /// `createSubscription`: the queue's cursor on this address's pages.
@@ -2819,141 +2826,181 @@ impl PagingStore {
         }
         let mut deleted: Vec<(i64, Option<PathBuf>)> = Vec::new();
         let subs: Vec<Arc<PageSubscription>>;
+        let was_paging: bool;
         {
             let mut st = lock(&self.state);
-            if !st.paging {
-                return;
-            }
             subs = st.subscriptions.values().cloned().collect();
-            let current = st.current.as_ref().map(|c| c.id);
-            // cleanupEntries, per subscription. What is taken from a cursor
-            // goes back if the journal does not take it.
-            let tx = storage.generate_id();
-            let mut wrote = false;
-            let mut taken: Vec<Taken> = Vec::new();
-            for sub in &subs {
-                let pages: Vec<i64> = lock(&sub.state).consumed.keys().copied().collect();
-                for page in pages {
-                    if Some(page) == current {
-                        continue;
+            was_paging = st.paging;
+            if !st.paging {
+                // `cleanupEmptyPages`: depage any empty page files left behind
+                // the current page (e.g. from backup sync) so `finishCleanup`
+                // deletes them and their cursor records, stopping at any page
+                // with data.
+                let last_page = st.current_page_id.saturating_sub(1);
+                let mut page = st.first_page;
+                while page <= last_page {
+                    if self.page_has_data(&st, page) {
+                        break;
                     }
-                    let messages = self.page_messages(&mut st, page);
-                    let exists = self.page_exists(&st, page);
-                    let mut s = lock(&sub.state);
-                    let Some(info) = s.consumed.get_mut(&page) else {
-                        continue;
-                    };
-                    if !info.is_done(true, messages, true) || info.is_pending_delete() {
-                        continue;
+                    match self.depage(&mut st) {
+                        Some(p) => {
+                            tracing::debug!(
+                                "Depaging empty page {} on address {}, which is not paging",
+                                p.0,
+                                self.address
+                            );
+                            deleted.push(p);
+                        }
+                        None => break,
                     }
-                    if messages <= 0 && !exists {
-                        s.consumed.remove(&page);
-                        continue;
-                    }
-                    if sub.persistent {
-                        // Without its complete record, the page keeps its
-                        // acknowledgements: deleted, its messages would come
-                        // back at the next start.
-                        match storage.store_page_complete_tx(
-                            tx,
-                            sub.queue_id,
-                            page,
-                            messages as i32,
-                        ) {
-                            Ok(r) => {
-                                info.complete = Some(r);
+                    page += 1;
+                }
+                for (p, _) in &deleted {
+                    st.cache.retain(|c| c.id != *p);
+                }
+                if deleted.is_empty() {
+                    return;
+                }
+            } else {
+                let current = st.current.as_ref().map(|c| c.id);
+                // cleanupEntries, per subscription. What is taken from a cursor
+                // goes back if the journal does not take it.
+                let tx = storage.generate_id();
+                let mut wrote = false;
+                let mut taken: Vec<Taken> = Vec::new();
+                for sub in &subs {
+                    let pages: Vec<i64> = lock(&sub.state).consumed.keys().copied().collect();
+                    for page in pages {
+                        if Some(page) == current {
+                            continue;
+                        }
+                        let messages = self.page_messages(&mut st, page);
+                        let exists = self.page_exists(&st, page);
+                        let mut s = lock(&sub.state);
+                        let Some(info) = s.consumed.get_mut(&page) else {
+                            continue;
+                        };
+                        if !info.is_done(true, messages, true) || info.is_pending_delete() {
+                            continue;
+                        }
+                        if messages <= 0 && !exists {
+                            s.consumed.remove(&page);
+                            continue;
+                        }
+                        if sub.persistent {
+                            // Without its complete record, the page keeps its
+                            // acknowledgements: deleted, its messages would come
+                            // back at the next start.
+                            match storage.store_page_complete_tx(
+                                tx,
+                                sub.queue_id,
+                                page,
+                                messages as i32,
+                            ) {
+                                Ok(r) => {
+                                    info.complete = Some(r);
+                                    wrote = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "AMQ222026: Error on cleaning up cursor pages: {e}"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        info.pending_delete = true;
+                        let acks = info.acks.take();
+                        for &r in acks.iter().flat_map(|a| a.values()) {
+                            if r >= 0 && storage.delete_record_tx(tx, r).is_ok() {
                                 wrote = true;
                             }
-                            Err(e) => {
-                                tracing::warn!("AMQ222026: Error on cleaning up cursor pages: {e}");
-                                continue;
-                            }
+                        }
+                        taken.push((sub.clone(), page, acks));
+                    }
+                }
+                if wrote && let Err(e) = storage.commit(tx) {
+                    tracing::warn!("AMQ222026: Error on cleaning up cursor pages: {e}");
+                    for (sub, page, acks) in taken {
+                        let mut s = lock(&sub.state);
+                        if let Some(info) = s.consumed.get_mut(&page) {
+                            info.acks = acks;
+                            info.complete = None;
+                            info.pending_delete = false;
                         }
                     }
-                    info.pending_delete = true;
-                    let acks = info.acks.take();
-                    for &r in acks.iter().flat_map(|a| a.values()) {
-                        if r >= 0 && storage.delete_record_tx(tx, r).is_ok() {
-                            wrote = true;
-                        }
+                }
+                // The first page some subscription has not finished.
+                let min_page = subs
+                    .iter()
+                    .filter_map(|s| s.first_page())
+                    .min()
+                    .unwrap_or(i64::MAX);
+                tracing::debug!(
+                    "{}: cleanup, pages {}..={} ({}), first unfinished {min_page}",
+                    self.address,
+                    st.first_page,
+                    st.current_page_id,
+                    st.number_of_pages
+                );
+                // cleanupRegularStream
+                let first = st.first_page;
+                let last_page = min_page
+                    .max(st.current_page_id.saturating_sub(1))
+                    .min(st.current_page_id);
+                let mut page = first;
+                while page <= last_page {
+                    if page > min_page && self.page_has_data(&st, page) {
+                        break;
                     }
-                    taken.push((sub.clone(), page, acks));
+                    let complete = (Some(page) != current && !self.page_has_data(&st, page)) || {
+                        let messages = self.page_messages(&mut st, page);
+                        let cache = Some(page) != current;
+                        subs.iter().all(|s| s.is_complete(page, messages, cache))
+                    };
+                    if !complete {
+                        break;
+                    }
+                    match self.depage(&mut st) {
+                        Some(p) => deleted.push(p),
+                        None => break,
+                    }
+                    page += 1;
                 }
-            }
-            if wrote && let Err(e) = storage.commit(tx) {
-                tracing::warn!("AMQ222026: Error on cleaning up cursor pages: {e}");
-                for (sub, page, acks) in taken {
-                    let mut s = lock(&sub.state);
-                    if let Some(info) = s.consumed.get_mut(&page) {
-                        info.acks = acks;
-                        info.complete = None;
-                        info.pending_delete = false;
+                // cleanupMiddleStream: later pages every queue has finished.
+                let later: Vec<i64> = subs
+                    .iter()
+                    .flat_map(|s| {
+                        lock(&s.state)
+                            .consumed
+                            .keys()
+                            .copied()
+                            .filter(|p| *p > min_page && Some(*p) != current)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                for p in later {
+                    if p <= st.first_page || deleted.iter().any(|(d, _)| *d == p) {
+                        continue;
+                    }
+                    let messages = self.page_messages(&mut st, p);
+                    if subs.iter().all(|s| s.is_complete(p, messages, true))
+                        && self.page_exists(&st, p)
+                    {
+                        st.number_of_pages -= 1;
+                        deleted.push((p, self.page_path(&st, p)));
                     }
                 }
-            }
-            // The first page some subscription has not finished.
-            let min_page = subs
-                .iter()
-                .filter_map(|s| s.first_page())
-                .min()
-                .unwrap_or(i64::MAX);
-            tracing::debug!(
-                "{}: cleanup, pages {}..={} ({}), first unfinished {min_page}",
-                self.address,
-                st.first_page,
-                st.current_page_id,
-                st.number_of_pages
-            );
-            // cleanupRegularStream
-            let first = st.first_page;
-            let mut page = first;
-            while page <= min_page.min(st.current_page_id) {
-                let complete = !self.page_exists(&st, page) || {
-                    let messages = self.page_messages(&mut st, page);
-                    let cache = Some(page) != current;
-                    subs.iter().all(|s| s.is_complete(page, messages, cache))
-                };
-                if !complete {
-                    break;
+                for (p, _) in &deleted {
+                    st.cache.retain(|c| c.id != *p);
                 }
-                match self.depage(&mut st) {
-                    Some(p) => deleted.push(p),
-                    None => break,
+                self.check_page_limit(&st);
+                let current_empty = st.current.as_ref().is_none_or(|c| c.entries.is_empty());
+                if st.number_of_pages == 0 || (st.number_of_pages == 1 && current_empty) {
+                    self.stop_paging(&mut st);
                 }
-                page += 1;
-            }
-            // cleanupMiddleStream: later pages every queue has finished.
-            let later: Vec<i64> = subs
-                .iter()
-                .flat_map(|s| {
-                    lock(&s.state)
-                        .consumed
-                        .keys()
-                        .copied()
-                        .filter(|p| *p > min_page && Some(*p) != current)
-                        .collect::<Vec<_>>()
-                })
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            for p in later {
-                if p <= st.first_page || deleted.iter().any(|(d, _)| *d == p) {
-                    continue;
-                }
-                let messages = self.page_messages(&mut st, p);
-                if subs.iter().all(|s| s.is_complete(p, messages, true)) && self.page_exists(&st, p)
-                {
-                    st.number_of_pages -= 1;
-                    deleted.push((p, self.page_path(&st, p)));
-                }
-            }
-            for (p, _) in &deleted {
-                st.cache.retain(|c| c.id != *p);
-            }
-            self.check_page_limit(&st);
-            let current_empty = st.current.as_ref().is_none_or(|c| c.entries.is_empty());
-            if st.number_of_pages == 0 || (st.number_of_pages == 1 && current_empty) {
-                self.stop_paging(&mut st);
             }
         }
         // finishCleanup
@@ -3024,9 +3071,11 @@ impl PagingStore {
             }
         }
         // stopPaging's `purgeFolder`, once the pages it deleted are gone.
-        let mut st = lock(&self.state);
-        if !st.paging {
-            self.purge_folder(&mut st);
+        if was_paging {
+            let mut st = lock(&self.state);
+            if !st.paging {
+                self.purge_folder(&mut st);
+            }
         }
     }
 
@@ -3833,6 +3882,89 @@ mod tests {
             .map(|r| r.position.message_nr)
             .collect();
         assert_eq!(order, [0, 1]);
+        broker.stop().unwrap();
+    }
+
+    /// ARTEMIS-6393: empty pages left behind the current page while not paging
+    /// are cleaned up; ARTEMIS-6381: the current writing page is never treated
+    /// as complete just because its file is empty or missing.
+    #[tokio::test]
+    async fn empty_pages_cleaned_when_not_paging_and_current_page_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = saranga_config::BrokerConfig::parse(
+            r#"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+                 <persistence-enabled>true</persistence-enabled>
+                 <journal-pool-files>2</journal-pool-files>
+                 <journal-file-size>65536</journal-file-size>
+               </core></configuration>"#,
+        )
+        .unwrap();
+        let config =
+            crate::BrokerConfig::from_file_config(&file, Arc::new(SelectorFilters), dir.path())
+                .unwrap();
+        let broker = crate::Broker::start(config).await.unwrap();
+        let po = broker.post_office();
+        let mut spec = QueueSpec::new("q", "q");
+        spec.auto_create_address = Some(true);
+        spec.durable = true;
+        po.create_queue(spec, false).unwrap();
+        let store = po.paging_store("q");
+
+        // Start paging and create page 1 (empty) and roll over to page 2 (empty).
+        store.start_paging();
+        {
+            let mut st = lock(&store.state);
+            let p1 = store.page_path(&st, 1).unwrap();
+            assert!(p1.exists());
+            // Remove page 1 while it is the current writing page (ARTEMIS-6381):
+            // cleanup must not treat it as complete while it holds a cursor's
+            // unacknowledged entry.
+            store.open_new_page(&mut st).unwrap();
+            assert_eq!(st.current_page_id, 2);
+            assert_eq!(st.number_of_pages, 2);
+            // Leave page mode with an empty page 1 behind current page 2.
+            st.paging = false;
+        }
+        store.cleanup();
+        {
+            let st = lock(&store.state);
+            assert_eq!(st.first_page, 2);
+            assert_eq!(st.current_page_id, 2);
+            assert_eq!(st.number_of_pages, 1);
+            assert!(!store.page_exists(&st, 1));
+            assert!(store.page_exists(&st, 2));
+        }
+
+        // ARTEMIS-6381: while paging on current page 2 with an unacknowledged
+        // message in the subscription, even if page 2's file has 0 bytes on
+        // disk, cleanup must NOT prematurely treat current page 2 as complete.
+        let q = po.queue("q").unwrap();
+        let sub = q.page_subscription().unwrap();
+        {
+            let mut st = lock(&store.state);
+            st.paging = true;
+            if let Some(c) = st.current.as_mut() {
+                c.entries.push(Arc::new(PageEntry {
+                    nr: 0,
+                    message: Some(ServerMessage::new(saranga_message::CoreMessage {
+                        message_id: 1,
+                        ..Default::default()
+                    })),
+                    tx_id: -1,
+                    queue_ids: vec![sub.queue_id],
+                }));
+            }
+        }
+        {
+            let mut s = lock(&sub.state);
+            s.empty = false;
+            s.counter = 1;
+        }
+        store.cleanup();
+        assert!(
+            store.is_paging(),
+            "current page must not be treated as complete when its file is empty"
+        );
         broker.stop().unwrap();
     }
 }

@@ -188,11 +188,10 @@ impl PersistedMap {
     pub fn get(&self, key: i16) -> Option<&MapValue> {
         self.entries.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
     }
-}
 
-impl Codec for PersistedMap {
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
-        let start = r.remaining();
+    /// Reads an `AbstractMapPersister` record with a caller-supplied maximum
+    /// element limit (e.g. `AMQPMessageMetadataPersister.MAX_ELEMENTS = 100`).
+    pub fn read_with_max(r: &mut Reader<'_>, max_elements: usize) -> Result<Self> {
         let size = r.i32()?;
         if size < HEADER_SIZE as i32 {
             return Err(DecodeError::Invalid(format!("invalid record size {size}")));
@@ -203,33 +202,41 @@ impl Codec for PersistedMap {
                 "record size {size} exceeds available bytes"
             )));
         }
-        let count = r.u16()? as usize;
-        if count > MAX_MAP_ELEMENTS {
+        let body = r.bytes(size - 4)?;
+        let mut sub = Reader::new(body);
+        let count = sub.u16()? as usize;
+        if count > max_elements {
             return Err(DecodeError::Invalid(format!(
-                "{count} map entries, max {MAX_MAP_ELEMENTS}"
+                "{count} map entries, max {max_elements}"
             )));
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let key = r.i16()?;
-            let value = match r.u8()? {
-                0 => MapValue::Boolean(r.bool()?),
-                1 => MapValue::String(r.string()?),
-                2 => MapValue::Integer(r.i32()?),
-                3 => MapValue::Long(r.i64()?),
-                4 => MapValue::Byte(r.i8()?),
-                5 => MapValue::ByteArray(r.byte_array()?),
+            let key = sub.i16()?;
+            let value = match sub.u8()? {
+                0 => MapValue::Boolean(sub.bool()?),
+                1 => MapValue::String(sub.string()?),
+                2 => MapValue::Integer(sub.i32()?),
+                3 => MapValue::Long(sub.i64()?),
+                4 => MapValue::Byte(sub.i8()?),
+                5 => MapValue::ByteArray(sub.byte_array()?),
                 t => return Err(DecodeError::Invalid(format!("unknown datatype id {t}"))),
             };
             entries.push((key, value));
         }
-        let used = start - r.remaining();
-        if used != size {
+        if !sub.is_empty() {
+            let used = size - sub.remaining();
             return Err(DecodeError::Invalid(format!(
                 "map record size {size} but {used} bytes decoded"
             )));
         }
         Ok(Self { entries })
+    }
+}
+
+impl Codec for PersistedMap {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Self::read_with_max(r, MAX_MAP_ELEMENTS)
     }
 
     fn write(&self, w: &mut Writer) {
@@ -278,9 +285,10 @@ impl Codec for Credentials {
 
 /// `FederationConnectionConfiguration`. Only the fields that go on the wire.
 ///
-/// Java quirk: `encode` writes `retryInterval` in the slot that `decode`
-/// reads as `maxRetryInterval`, so the wire `max_retry_interval` always
-/// equals `retry_interval` for Java senders.
+/// Java quirk (fixed in Artemis 2.58.0, `ARTEMIS-6306`): before 2.58.0,
+/// `encode` wrote `retryInterval` in the slot that `decode` reads as
+/// `maxRetryInterval`, so the wire `max_retry_interval` always equaled
+/// `retry_interval` for pre-2.58 Java senders.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FederationConnectionConfiguration {
     pub username: Option<JString>,

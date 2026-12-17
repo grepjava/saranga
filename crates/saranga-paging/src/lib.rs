@@ -333,27 +333,51 @@ mod tests {
     /// not to the end of the record.
     #[test]
     fn a_paged_amqp_large_message_keeps_its_queue_ids() {
+        use saranga_storage::ids::persister;
         use saranga_storage::message::AmqpLargeMessageRecord;
         // 2 ints, a value, 3 ints, a value, 1 int, a value, 2 ints, a value
         // (null each), then the expiration and the re-encoded flag.
-        let mut saved = Vec::new();
+        let mut saved_base = Vec::new();
         for ints in [2, 3, 1, 2] {
-            saved.extend(vec![0u8; 4 * ints]);
-            saved.push(0x40);
+            saved_base.extend(vec![0u8; 4 * ints]);
+            saved_base.push(0x40);
         }
-        saved.extend(1234i64.to_be_bytes());
-        saved.push(0);
+        let mut saved_v1 = saved_base.clone();
+        saved_v1.extend(1234i64.to_be_bytes());
+        saved_v1.push(0);
         let amqp = PagedMessage {
             transaction_id: -1,
             body: PagedBody::OtherLarge(PersistedMessage::AmqpLarge(AmqpLargeMessageRecord {
+                persister_id: persister::AMQP_LARGE_MESSAGE,
                 message_id: 42,
                 durable: true,
                 message_format: 0,
                 address: Some("a".into()),
                 extra_properties: None,
-                saved_encoding: saved,
+                saved_encoding: saved_v1,
+                expiration: None,
+                memory_estimate: None,
+                priority: None,
+                reencoded: None,
             })),
             queue_ids: vec![7, 8],
+        };
+        let amqp_v2 = PagedMessage {
+            transaction_id: -1,
+            body: PagedBody::OtherLarge(PersistedMessage::AmqpLarge(AmqpLargeMessageRecord {
+                persister_id: persister::AMQP_LARGE_MESSAGE_V2,
+                message_id: 44,
+                durable: false,
+                message_format: 0,
+                address: Some("a".into()),
+                extra_properties: None,
+                saved_encoding: saved_base,
+                expiration: Some(5678),
+                memory_estimate: Some(1024),
+                priority: Some(4),
+                reencoded: Some(true),
+            })),
+            queue_ids: vec![9, 10],
         };
         let after = PagedMessage {
             transaction_id: -1,
@@ -361,10 +385,11 @@ mod tests {
             queue_ids: vec![7],
         };
         let mut file = amqp.encode_record().unwrap();
+        file.extend(amqp_v2.encode_record().unwrap());
         file.extend(after.encode_record().unwrap());
         let page = read_page(&file);
         assert!(!page.suspect);
-        assert_eq!(page.messages, vec![amqp, after]);
+        assert_eq!(page.messages, vec![amqp, amqp_v2, after]);
     }
 
     #[test]

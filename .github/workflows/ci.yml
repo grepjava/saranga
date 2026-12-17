@@ -31,7 +31,7 @@ jobs:
   # tests, and that its client is generated from the API's document; then
   # a broker with the pages built in, checked by the console suite with
   # Playwright driving the pages; then the console across a cluster with an
-  # Artemis 2.57.0 node, whose distribution is cached as for the ha job.
+  # Artemis 2.58.0 node, whose distribution is cached as for the ha job.
   console:
     runs-on: ubuntu-latest
     env:
@@ -70,24 +70,24 @@ jobs:
       - id: artemis
         uses: actions/cache@v4
         with:
-          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.57.0-bin
-          key: artemis-dist-2.57.0
+          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.58.0-bin
+          key: artemis-dist-2.58.0
       - name: Build the Artemis distribution
         if: steps.artemis.outputs.cache-hit != 'true'
         run: |
-          git clone -c core.autocrlf=false --depth 1 --branch 2.57.0 https://github.com/apache/activemq-artemis.git reference/activemq-artemis
+          git clone -c core.autocrlf=false --depth 1 --branch 2.58.0 https://github.com/apache/activemq-artemis.git reference/activemq-artemis
           cd reference/activemq-artemis
           mvn -B -ntp install -pl artemis-distribution -am -DskipTests -Dcheckstyle.skip -Drat.skip -Denforcer.skip -Dmaven.javadoc.skip
       - run: NODE3=artemis bash tests/interop/console/cluster.sh
 
   # Phase 9's exit check: a Java broker and a Saranga broker as each
   # other's backup, failing over and back under load without losing a
-  # committed message. Artemis 2.57.0 is tagged but not published, so its
+  # committed message. Artemis 2.58.0 is tagged but not published, so its
   # distribution is built from the tag once and cached.
   ha:
     runs-on: ubuntu-latest
     env:
-      ARTEMIS_VERSION: 2.57.0
+      ARTEMIS_VERSION: 2.58.0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -99,8 +99,8 @@ jobs:
       - id: artemis
         uses: actions/cache@v4
         with:
-          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.57.0-bin
-          key: artemis-dist-2.57.0
+          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.58.0-bin
+          key: artemis-dist-2.58.0
       - name: Build the Artemis distribution
         if: steps.artemis.outputs.cache-hit != 'true'
         run: |
@@ -121,7 +121,7 @@ jobs:
   chaos:
     runs-on: ubuntu-latest
     env:
-      ARTEMIS_VERSION: 2.57.0
+      ARTEMIS_VERSION: 2.58.0
       DURATION: 60
     steps:
       - uses: actions/checkout@v4
@@ -134,8 +134,8 @@ jobs:
       - id: artemis
         uses: actions/cache@v4
         with:
-          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.57.0-bin
-          key: artemis-dist-2.57.0
+          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.58.0-bin
+          key: artemis-dist-2.58.0
       - name: Build the Artemis distribution
         if: steps.artemis.outputs.cache-hit != 'true'
         run: |
@@ -163,12 +163,12 @@ jobs:
 
   # Phase 11: the web suite. Saranga serves the Artemis distribution's
   # console, and every console and Jolokia request is compared with an
-  # Artemis 2.57.0 container's answer. On a cache hit only the
+  # Artemis 2.58.0 container's answer. On a cache hit only the
   # distribution is restored, so artemis-docker is fetched for the image.
   web:
     runs-on: ubuntu-latest
     env:
-      ARTEMIS_VERSION: 2.57.0
+      ARTEMIS_VERSION: 2.58.0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -183,8 +183,8 @@ jobs:
       - id: artemis
         uses: actions/cache@v4
         with:
-          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.57.0-bin
-          key: artemis-dist-2.57.0
+          path: reference/activemq-artemis/artemis-distribution/target/apache-artemis-2.58.0-bin
+          key: artemis-dist-2.58.0
       - name: Build the Artemis distribution
         if: steps.artemis.outputs.cache-hit != 'true'
         run: |

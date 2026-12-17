@@ -58,12 +58,14 @@ pub struct Settings {
     pub receive_maximum: i32,
     /// `serverKeepAlive`, in seconds; -1 or 0 to use the client's.
     pub server_keep_alive: i32,
-    /// `maximumPacketSize`; -1 for none.
+    /// `mqttMaxPacketSize` (or deprecated `maximumPacketSize`); -1 for none.
     pub maximum_packet_size: i32,
     /// `closeMqttConnectionOnPublishAuthorizationFailure`.
     pub close_on_publish_authorization_failure: bool,
     /// `allowLinkStealing`.
     pub allow_link_stealing: bool,
+    /// `rejectUnexpectedDuplicatePacketId`.
+    pub reject_unexpected_duplicate_packet_id: bool,
     /// `defaultMaximumInFlightPublishMessages`.
     pub default_maximum_in_flight: i32,
     /// The subscription queues' filter: no management messages.
@@ -87,17 +89,28 @@ impl Settings {
             "NOT ((AMQAddress = '{}') OR (AMQAddress = '{}')",
             config.management_address, config.management_notification_address
         );
+        let mqtt_max = p("mqttMaxPacketSize").and_then(|v| v.parse::<i32>().ok());
+        let legacy_max = p("maximumPacketSize");
+        if legacy_max.is_some() {
+            tracing::info!(
+                "AMQ221038: Configuration option 'maximumPacketSize' is deprecated and will be removed in a future version. Use 'mqttMaxPacketSize' instead. Consult the manual for details."
+            );
+        }
+        let maximum_packet_size = mqtt_max
+            .or_else(|| legacy_max.and_then(|v| v.parse::<i32>().ok()))
+            .unwrap_or(util::DEFAULT_MAXIMUM_PACKET_SIZE);
         Self {
             default_session_expiry_interval: int("defaultMqttSessionExpiryInterval", -1),
             topic_alias_maximum: int("topicAliasMaximum", util::DEFAULT_TOPIC_ALIAS_MAX),
             receive_maximum: int("receiveMaximum", util::DEFAULT_RECEIVE_MAXIMUM),
             server_keep_alive: int("serverKeepAlive", util::DEFAULT_SERVER_KEEP_ALIVE),
-            maximum_packet_size: int("maximumPacketSize", util::DEFAULT_MAXIMUM_PACKET_SIZE),
+            maximum_packet_size,
             close_on_publish_authorization_failure: flag(
                 "closeMqttConnectionOnPublishAuthorizationFailure",
                 true,
             ),
             allow_link_stealing: flag("allowLinkStealing", true),
+            reject_unexpected_duplicate_packet_id: flag("rejectUnexpectedDuplicatePacketId", false),
             default_maximum_in_flight: int(
                 "defaultMaximumInFlightPublishMessages",
                 util::DEFAULT_MAXIMUM_IN_FLIGHT_PUBLISH_MESSAGES,
@@ -249,5 +262,44 @@ impl ProtocolManager for MqttProtocol {
                 }
             });
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acceptor_with(pairs: &[(&str, &str)]) -> Acceptor {
+        let mut a = Acceptor::default();
+        for (k, v) in pairs {
+            a.params.insert((*k).to_owned(), (*v).to_owned());
+        }
+        a
+    }
+
+    #[test]
+    fn settings_max_packet_size_and_duplicate_rejection() {
+        let cfg = MqttConfig::default();
+
+        let defaults = Settings::from(&acceptor_with(&[]), &cfg);
+        assert_eq!(defaults.maximum_packet_size, 1024 * 1024);
+        assert!(!defaults.reject_unexpected_duplicate_packet_id);
+
+        let mqtt_only = Settings::from(&acceptor_with(&[("mqttMaxPacketSize", "4096")]), &cfg);
+        assert_eq!(mqtt_only.maximum_packet_size, 4096);
+
+        let legacy_only = Settings::from(&acceptor_with(&[("maximumPacketSize", "2048")]), &cfg);
+        assert_eq!(legacy_only.maximum_packet_size, 2048);
+
+        let both = Settings::from(
+            &acceptor_with(&[
+                ("maximumPacketSize", "2048"),
+                ("mqttMaxPacketSize", "8192"),
+                ("rejectUnexpectedDuplicatePacketId", "true"),
+            ]),
+            &cfg,
+        );
+        assert_eq!(both.maximum_packet_size, 8192);
+        assert!(both.reject_unexpected_duplicate_packet_id);
     }
 }

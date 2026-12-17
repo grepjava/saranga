@@ -440,6 +440,10 @@ pub struct ClusterConnectionConfiguration {
     pub cluster_notification_attempts: i32,
     pub client_id: Option<String>,
     pub topology_scanner_attempts: i32,
+    pub scale_down_reaper_period: i64,
+    pub scale_down_reaper_grace_ticks: i32,
+    pub scale_down_reaper_max_attempts: i32,
+    pub treat_disconnect_as_permanent: bool,
 }
 
 impl ClusterConnectionConfiguration {
@@ -472,6 +476,10 @@ impl ClusterConnectionConfiguration {
             cluster_notification_attempts: 2,
             client_id: None,
             topology_scanner_attempts: 30,
+            scale_down_reaper_period: 1000,
+            scale_down_reaper_grace_ticks: 10,
+            scale_down_reaper_max_attempts: 30,
+            treat_disconnect_as_permanent: true,
         }
     }
 }
@@ -1233,7 +1241,8 @@ impl Default for Configuration {
             mqtt_subscription_persistence_enabled: true,
             suppress_session_notifications: false,
             literal_match_markers: None,
-            view_permission_method_match_pattern: "^(get|is|count|list|browse|query).*$".to_owned(),
+            view_permission_method_match_pattern: "^(get|is|count|list|browse|query|canInvoke).*$"
+                .to_owned(),
             management_rbac_prefix: "mops".to_owned(),
             management_messages_rbac: false,
             mirror_ack_manager_queue_attempts: 5,
@@ -1275,7 +1284,9 @@ pub fn read_configuration(
         .skip(1)
         .find(|n| n.is_element() && n.tag_name().name() == "core");
     match core {
-        Some(core) => parse_main_config(core, url),
+        Some(core) => {
+            parse::parse_main_config_with(core, url, validation == crate::Validation::Reload)
+        }
         None => Ok(Configuration::default()),
     }
 }

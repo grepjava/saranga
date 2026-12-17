@@ -121,6 +121,9 @@ pub struct AddressSettings {
     /// `redistribution-delay`: -1 never redistributes a queue's messages to
     /// other nodes of the cluster.
     pub redistribution_delay: i64,
+    /// `preserve-delivery-count-on-redistribution`: carry delivery count over
+    /// when a message is redistributed to another broker in the cluster.
+    pub preserve_delivery_count_on_redistribution: bool,
 }
 
 /// `PageFullMessagePolicy`.
@@ -245,6 +248,8 @@ impl Default for AddressSettings {
             slow_consumer_policy: saranga_config::AddressSettings::DEFAULT_SLOW_CONSUMER_POLICY,
             enable_metrics: saranga_config::AddressSettings::DEFAULT_ENABLE_METRICS,
             redistribution_delay: saranga_config::AddressSettings::DEFAULT_REDISTRIBUTION_DELAY,
+            preserve_delivery_count_on_redistribution:
+                saranga_config::AddressSettings::DEFAULT_PRESERVE_DELIVERY_COUNT_ON_REDISTRIBUTION,
             management_message_attribute_size_limit: 256,
         }
     }

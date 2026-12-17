@@ -424,6 +424,13 @@ fn qualified_name<'t>(text: &'t str, n: Node<'_, '_>) -> &'t str {
 }
 
 pub(crate) fn parse_document(text: &str) -> Result<BrokerConfig> {
+    parse_document_with(text, false)
+}
+
+pub(crate) fn parse_document_with(
+    text: &str,
+    ignore_security_setting_plugins: bool,
+) -> Result<BrokerConfig> {
     let options = ParsingOptions {
         allow_dtd: true,
         ..ParsingOptions::default()
@@ -444,7 +451,12 @@ pub(crate) fn parse_document(text: &str) -> Result<BrokerConfig> {
     }
 
     match first(root, "core") {
-        Some(core) => parse_core(core, &mut config, &mut warnings)?,
+        Some(core) => parse_core(
+            core,
+            &mut config,
+            &mut warnings,
+            ignore_security_setting_plugins,
+        )?,
         None => warnings.push(Warning::NoCoreElement),
     }
     // `FileBroker` deploys `LegacyJMSConfiguration` after the core: the
@@ -486,6 +498,7 @@ fn parse_core(
     core: Node<'_, '_>,
     config: &mut BrokerConfig,
     warnings: &mut Vec<Warning>,
+    ignore_security_setting_plugins: bool,
 ) -> Result<()> {
     warn_unknown_children(warnings, core, CORE_ELEMENTS);
     parse_legacy_queues(core, config, warnings)?;
@@ -512,13 +525,13 @@ fn parse_core(
     parse_discovery_groups(core, config, warnings)?;
     parse_cluster_connections(core, config, warnings)?;
     parse_grouping_handler(core, config)?;
-    parse_security_settings(core, config, warnings)?;
+    parse_security_settings(core, config, warnings, ignore_security_setting_plugins)?;
     parse_broker_plugins(core, config)?;
     parse_interceptors(core, config);
     parse_address_settings(core, config, warnings)?;
     parse_addresses(core, config, warnings)?;
     parse_bridges(core, config)?;
-    parse_federations(core, config)?;
+    parse_federations(core, config, warnings)?;
     parse_broker_connections(core, config)?;
     parse_diverts(core, config, warnings)?;
     for node in all(core, "connection-router") {
@@ -581,6 +594,7 @@ fn parse_ha_policy(
         match kind {
             "shared-store" => {
                 if first(ha, "colocated").is_some() {
+                    deprecated(warnings, "colocated", "");
                     return Err(refuse("a colocated backup is not supported"));
                 }
                 let primary = |n: Node<'_, '_>| HaPolicy::SharedStorePrimary {
@@ -634,6 +648,7 @@ fn parse_ha_policy(
             }
             "replication" => {
                 if first(ha, "colocated").is_some() {
+                    deprecated(warnings, "colocated", "");
                     return Err(refuse("a colocated backup is not supported"));
                 }
                 let (node, backup) = if let Some(n) = first(ha, "master") {
@@ -1590,6 +1605,22 @@ fn parse_cluster_connections(
             &mut c.topology_scanner_attempts,
             s.i32("topology-scanner-attempts", Check::MinusOneOrGeZero)?,
         );
+        set_value(
+            &mut c.scale_down_reaper_period,
+            s.i64("scale-down-reaper-period", Check::MinusOneOrGeZero)?,
+        );
+        set_value(
+            &mut c.scale_down_reaper_grace_ticks,
+            s.i32("scale-down-reaper-grace-ticks", Check::GtZero)?,
+        );
+        set_value(
+            &mut c.scale_down_reaper_max_attempts,
+            s.i32("scale-down-reaper-max-attempts", Check::MinusOneOrGeZero)?,
+        );
+        set_value(
+            &mut c.treat_disconnect_as_permanent,
+            s.bool("treat-disconnect-as-permanent"),
+        );
         let mut discovery = None;
         for child in elements(node) {
             match child.tag_name().name() {
@@ -1803,6 +1834,7 @@ fn parse_security_settings(
     core: Node<'_, '_>,
     config: &mut BrokerConfig,
     warnings: &mut Vec<Warning>,
+    ignore_security_setting_plugins: bool,
 ) -> Result<()> {
     let Some(list) = first(core, "security-settings") else {
         return Ok(());
@@ -1882,31 +1914,36 @@ fn parse_security_settings(
         }
     }
 
-    for node in all(list, "security-setting-plugin") {
-        let class_name = required_attribute(node, "class-name")?;
-        let mut settings = Vec::new();
-        let children =
-            elements(node).filter(|c| c.tag_name().name().eq_ignore_ascii_case("setting"));
-        for setting in children {
-            let name = setting.attribute("name").unwrap_or_default().to_owned();
-            let mut value = setting.attribute("value").unwrap_or_default().to_owned();
-            if mask::is_enc_masked(&value) {
-                value =
-                    mask::resolve_mask(config.mask_password, &value, Some(&config.password_codec))
-                        .map_err(|e| mask_error(&name, &value, e))?;
+    if !ignore_security_setting_plugins {
+        for node in all(list, "security-setting-plugin") {
+            let class_name = required_attribute(node, "class-name")?;
+            let mut settings = Vec::new();
+            let children =
+                elements(node).filter(|c| c.tag_name().name().eq_ignore_ascii_case("setting"));
+            for setting in children {
+                let name = setting.attribute("name").unwrap_or_default().to_owned();
+                let mut value = setting.attribute("value").unwrap_or_default().to_owned();
+                if mask::is_enc_masked(&value) {
+                    value = mask::resolve_mask(
+                        config.mask_password,
+                        &value,
+                        Some(&config.password_codec),
+                    )
+                    .map_err(|e| mask_error(&name, &value, e))?;
+                }
+                settings.push((name, value));
             }
-            settings.push((name, value));
-        }
-        warnings.push(Warning::Unsupported {
-            name: "security-setting-plugin".to_owned(),
-            reason: "security setting plugins are not supported; use <security-setting>",
-        });
-        config
-            .security_setting_plugins
-            .push(SecuritySettingPluginConfig {
-                class_name,
-                settings,
+            warnings.push(Warning::Unsupported {
+                name: "security-setting-plugin".to_owned(),
+                reason: "security setting plugins are not supported; use <security-setting>",
             });
+            config
+                .security_setting_plugins
+                .push(SecuritySettingPluginConfig {
+                    class_name,
+                    settings,
+                });
+        }
     }
     Ok(())
 }
@@ -2026,6 +2063,9 @@ pub(crate) fn parse_address_setting(
             "default-group-first-key" => a.default_group_first_key = Some(text()),
             "max-delivery-attempts" => a.max_delivery_attempts = Some(node_i32(child)?),
             "redistribution-delay" => a.redistribution_delay = Some(node_i64(child)?),
+            "preserve-delivery-count-on-redistribution" => {
+                a.preserve_delivery_count_on_redistribution = Some(node_bool(child));
+            }
             "send-to-dla-on-no-route" => a.send_to_dla_on_no_route = Some(node_bool(child)),
             "slow-consumer-threshold" => {
                 a.slow_consumer_threshold = Some(check(Check::MinusOneOrGtZero, node_i64(child)?)?);
@@ -2347,7 +2387,11 @@ fn parse_bridge(node: Node<'_, '_>, config: &BrokerConfig) -> Result<crate::Brid
 /// `<federations>`: `parseFederationsConfiguration` (its
 /// `downstream-authorization`) and each `<federation>` child
 /// (`parseFederationConfiguration`).
-fn parse_federations(core: Node<'_, '_>, config: &mut BrokerConfig) -> Result<()> {
+fn parse_federations(
+    core: Node<'_, '_>,
+    config: &mut BrokerConfig,
+    warnings: &mut Vec<Warning>,
+) -> Result<()> {
     let lists: Vec<_> = all(core, "federations").collect();
     for list in lists {
         if let Some(roles) = list.attribute("downstream-authorization") {
@@ -2362,6 +2406,10 @@ fn parse_federations(core: Node<'_, '_>, config: &mut BrokerConfig) -> Result<()
         for node in
             elements(list).filter(|c| c.tag_name().name().eq_ignore_ascii_case("federation"))
         {
+            warnings.push(Warning::Deprecated {
+                name: "federation".to_owned(),
+                alternative: "amqp-federation",
+            });
             let federation = parse_federation(node, config)?;
             config.federations.push(federation);
         }
@@ -2634,6 +2682,7 @@ fn parse_amqp_federation_address_policy(
                 let v = int_attribute(name, value)?;
                 p.max_hops = Check::MinusOneOrGeZero.apply(name, v.into())? as i32;
             }
+            "auto-create" => p.auto_create = Some(java_parse_bool(value)),
             "auto-delete" => p.auto_delete = Some(java_parse_bool(value)),
             "auto-delete-delay" => {
                 p.auto_delete_delay = Some(long_attribute(name, value, Check::GeZero)?);
@@ -2665,10 +2714,20 @@ fn parse_amqp_federation_queue_policy(
         ..Default::default()
     };
     for a in node.attributes() {
-        match a.name() {
-            "include-federated" => p.include_federated = java_parse_bool(a.value()),
+        let (name, value) = (a.name(), a.value());
+        match name {
+            "include-federated" => p.include_federated = java_parse_bool(value),
+            "auto-create" => p.auto_create = Some(java_parse_bool(value)),
+            "auto-delete" => p.auto_delete = Some(java_parse_bool(value)),
+            "auto-delete-delay" => {
+                p.auto_delete_delay = Some(long_attribute(name, value, Check::GeZero)?);
+            }
+            "auto-delete-message-count" => {
+                p.auto_delete_message_count =
+                    Some(long_attribute(name, value, Check::MinusOneOrGeZero)?);
+            }
             "priority-adjustment" => {
-                p.priority_adjustment = Some(int_attribute(a.name(), a.value())?);
+                p.priority_adjustment = Some(int_attribute(name, value)?);
             }
             _ => {}
         }
@@ -2873,9 +2932,7 @@ fn parse_queue_policy(node: Node<'_, '_>) -> Result<crate::FederationQueuePolicy
     Ok(p)
 }
 
-/// `getAddressPolicy`. As in Artemis 2.57, the hops are read from a
-/// `max-consumers` attribute, which the schema does not have, and the
-/// schema's `max-hops` is not read: `max_hops` stays 0.
+/// `getAddressPolicy`.
 fn parse_address_policy(node: Node<'_, '_>) -> Result<crate::FederationAddressPolicyConfig> {
     let mut p = crate::FederationAddressPolicyConfig {
         name: node.attribute("name").unwrap_or_default().to_owned(),
@@ -2884,7 +2941,7 @@ fn parse_address_policy(node: Node<'_, '_>) -> Result<crate::FederationAddressPo
     for a in node.attributes() {
         let (name, value) = (a.name(), a.value());
         match name {
-            "max-consumers" => {
+            "max-hops" => {
                 let v = int_attribute(name, value)?;
                 p.max_hops = Check::MinusOneOrGeZero.apply(name, v.into())? as i32;
             }
@@ -2918,8 +2975,7 @@ fn parse_address_policy(node: Node<'_, '_>) -> Result<crate::FederationAddressPo
     Ok(p)
 }
 
-/// `getFederationStream`: an `<upstream>` or `<downstream>`. As in Artemis
-/// 2.57, `share-connection` is not read.
+/// `getFederationStream`: an `<upstream>` or `<downstream>`.
 fn parse_federation_stream(
     node: Node<'_, '_>,
     config: &impl MaskSettings,
@@ -2935,6 +2991,7 @@ fn parse_federation_stream(
         c.priority_adjustment = int_attribute("priority-adjustment", v)?;
     }
     c.ha = s.bool("ha").unwrap_or(false);
+    c.share_connection = s.bool("share-connection").unwrap_or(false);
     set_value(
         &mut c.circuit_breaker_timeout,
         s.i64("circuit-breaker-timeout", Check::MinusOneOrGeZero)?,

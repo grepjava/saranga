@@ -65,11 +65,15 @@ pub fn describe(record: &PersistedMessage) -> Option<(Option<String>, String)> {
         // The file's durability; getEncodeSize is 0.
         PersistedMessage::AmqpLarge(r) => (r.durable, 0),
         // Data print scans the message (getUserID) before toString: a
-        // header without durable is then not durable.
-        _ => (
-            m.header().and_then(|h| h.durable).unwrap_or(false),
+        // header without durable is then not durable unless V4 persisted it.
+        PersistedMessage::Amqp(r) => (
+            m.header()
+                .and_then(|h| h.durable)
+                .or(r.durable)
+                .unwrap_or(false),
             m.encode_size(),
         ),
+        PersistedMessage::Core(_) => unreachable!(),
     };
     let text = format!(
         "{class}( [durable={durable}, messageID={}, address={}, size={size}, scanningStatus=SCANNED, applicationProperties={application_properties}, messageAnnotations={message_annotations}, properties={properties}, extraProperties = {extra}]",

@@ -3,16 +3,20 @@
 //! the cursor records say about them.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use saranga_message::CoreMessage;
 use saranga_storage::RecordCodec;
 use saranga_storage::codec::{CursorAckRecordEncoding, PageTransactionEncoding};
-use saranga_storage::describe::{JournalDescription, core_message_to_string, properties_to_string};
+use saranga_storage::describe::{
+    BrokerInfo, JournalDescription, core_message_to_string, properties_to_string,
+};
 use saranga_storage::ids;
 use saranga_storage::java;
 use saranga_storage::message::PersistedMessage;
+use saranga_storage::table::TableOut;
 
 use crate::{PagedBody, PagedMessage, page_id_of, read_page};
 
@@ -175,8 +179,46 @@ fn describe(m: &PagedMessage, record: &[u8], safe: bool) -> String {
     }
 }
 
+/// The message cell for the table output (`!ascii`).
+fn describe_table(m: &PagedMessage, record: &[u8], safe: bool) -> String {
+    match &m.body {
+        PagedBody::Message(PersistedMessage::Core(c)) => {
+            let msg = c.to_message();
+            let size = c.buffer_size();
+            if safe {
+                format!("CoreMessage(size={size})")
+            } else {
+                core_message_to_string(&msg, size, record)
+            }
+        }
+        PagedBody::CoreLarge(msg) => {
+            if safe {
+                "NullStorageLargeServerMessage(safe data)".to_owned()
+            } else {
+                null_storage_large_to_string(msg)
+            }
+        }
+        PagedBody::Message(other) | PagedBody::OtherLarge(other) => {
+            let class = if other.is_large() {
+                "AMQPLargeMessage"
+            } else {
+                "AMQPStandardMessage"
+            };
+            if safe {
+                format!("{class}(safe data)")
+            } else {
+                format!(
+                    "{class}(<AMQP sections not printed by saranga>)@{}",
+                    java::bytes_hash(record)
+                )
+            }
+        }
+    }
+}
+
 /// `PrintData.printPages`: `max_pages` stops after that many pages of a
 /// store.
+#[allow(clippy::too_many_arguments)]
 pub fn print_pages(
     out: &mut dyn Write,
     paging: &Path,
@@ -184,12 +226,28 @@ pub fn print_pages(
     bindings: Option<&JournalDescription>,
     safe: bool,
     max_pages: Option<u32>,
+    ascii: bool,
+    broker_info: &BrokerInfo,
 ) -> io::Result<()> {
     let info = cursors_info(messages);
     let existing: HashSet<i64> = bindings
         .and_then(|b| b.queue_bindings.as_ref())
         .map(|q| q.iter().map(|(id, _)| *id).collect())
         .unwrap_or_default();
+    let id_column_size = broker_info.id_column_size();
+    let page_table = (!ascii).then(|| {
+        TableOut::new(
+            "|",
+            2,
+            vec![
+                10,
+                id_column_size,
+                id_column_size,
+                if safe { 10 } else { 100 },
+                30,
+            ],
+        )
+    });
     for store in stores(paging) {
         writeln!(
             out,
@@ -227,9 +285,26 @@ pub fn print_pages(
             while !path(pgid).exists() && pgid < current {
                 pgid += 1;
             }
-            writeln!(out, "*******   Page {pgid}")?;
+            if ascii {
+                writeln!(out, "*******   Page {pgid}")?;
+            }
             let data = std::fs::read(path(pgid)).unwrap_or_default();
             let page = read_page(&data);
+            if let Some(table) = &page_table {
+                table.write_top_separator(out)?;
+                table.write_row(
+                    out,
+                    &[
+                        "Page",
+                        "Msg",
+                        "TX",
+                        if safe { "Size" } else { "Message" },
+                        "Queues",
+                    ],
+                    None,
+                )?;
+                table.write_separator(out)?;
+            }
             let mut at = 0usize;
             for (msg_id, m) in page.messages.iter().enumerate() {
                 // The record bytes, for the identity hash Java prints.
@@ -238,52 +313,80 @@ pub fn print_pages(
                 let record = &data[at..at + size + crate::SIZE_RECORD];
                 at += size + crate::SIZE_RECORD;
                 let msg_id = msg_id as i32;
-                write!(
-                    out,
-                    "pg={pgid}, msg={msg_id},pgTX={}{}",
-                    m.transaction_id,
-                    describe(m, record, safe)
-                )?;
-                write!(out, ",Queues = ")?;
+                let mut queues_str = String::new();
                 let mut ack_count = 0;
                 for (i, q) in m.queue_ids.iter().enumerate() {
-                    write!(out, "{q}")?;
+                    if safe {
+                        let _ = write!(queues_str, "{q}");
+                    } else if let Some(name) = broker_info.queues.get(q) {
+                        let _ = write!(queues_str, "{name}[{q}]");
+                    } else {
+                        let _ = write!(queues_str, "{q}");
+                    }
                     let mut acked = info
                         .acks
                         .get(q)
                         .is_some_and(|a| a.contains(&(pgid, msg_id)));
                     if acked {
-                        write!(out, " (ACK)")?;
+                        queues_str.push_str(" (ACK)");
                     }
                     if info.complete.get(q).is_some_and(|c| c.contains(&pgid)) {
                         acked = true;
-                        write!(out, " (PG-COMPLETE)")?;
+                        queues_str.push_str(" (PG-COMPLETE)");
                     }
                     if !existing.contains(q) {
-                        write!(out, " (N/A) ")?;
+                        queues_str.push_str(" (N/A)");
                         acked = true;
                     }
                     if acked {
                         ack_count += 1;
                     } else {
-                        write!(out, " (OK) ")?;
+                        queues_str.push_str(" (OK)");
                     }
                     if i + 1 < m.queue_ids.len() {
-                        write!(out, ",")?;
+                        queues_str.push_str(", ");
                     }
                 }
                 if m.transaction_id >= 0 && !info.page_txs.contains(&m.transaction_id) {
-                    write!(out, ", **PG_TX_NOT_FOUND**")?;
+                    queues_str.push_str(", **PG_TX_NOT_FOUND**");
                 }
-                writeln!(out)?;
-                if ack_count != m.queue_ids.len() {
+                if let Some(table) = &page_table {
+                    let tx_str = if m.transaction_id >= 0 {
+                        m.transaction_id.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let msg_str = describe_table(m, record, safe);
+                    table.write_row(
+                        out,
+                        &[
+                            &pgid.to_string(),
+                            &msg_id.to_string(),
+                            &tx_str,
+                            &msg_str,
+                            &queues_str,
+                        ],
+                        None,
+                    )?;
+                } else {
                     writeln!(
                         out,
-                        "^^^ Previous record has {ack_count} acked queues and {} queues routed",
-                        m.queue_ids.len()
+                        "pg={pgid}, msg={msg_id},pgTX={}{},Queues = {queues_str}",
+                        m.transaction_id,
+                        describe(m, record, safe)
                     )?;
-                    writeln!(out)?;
+                    if ack_count != m.queue_ids.len() {
+                        writeln!(
+                            out,
+                            "^^^ Previous record has {ack_count} acked queues and {} queues routed",
+                            m.queue_ids.len()
+                        )?;
+                        writeln!(out)?;
+                    }
                 }
+            }
+            if let Some(table) = &page_table {
+                table.write_bottom_separator(out)?;
             }
             pgid += 1;
         }

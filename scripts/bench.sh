@@ -45,7 +45,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 DIST="${ARTEMIS_DIST:-$ROOT/reference/activemq-artemis/artemis-distribution/target/apache-artemis-$VERSION-bin/apache-artemis-$VERSION}"
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 WORK="${WORK:-$ROOT/target/bench}"

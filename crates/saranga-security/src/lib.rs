@@ -28,6 +28,6 @@ pub use basic::{BasicSecurityManager, UserDirectory};
 pub use jaas::{LoginConfig, PeerCertificate, Principal, Subject};
 pub use manager::{ConnectionInfo, JaasSecurityManager, SecurityManager};
 pub use store::{
-    Authenticated, SecurityAuth, SecurityError, SecurityStore, SecurityStoreConfig, Violation,
-    ViolationListener,
+    Authenticated, ReauthenticationFailureListener, SecurityAuth, SecurityError, SecurityStore,
+    SecurityStoreConfig, Violation, ViolationListener,
 };

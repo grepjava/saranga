@@ -2570,7 +2570,9 @@ impl Conn {
             FedSenderRole::Address => {
                 self.resolve_address_sender(channel, &attach, &source, &federation)
             }
-            FedSenderRole::Queue => self.resolve_queue_sender(channel, &source, &federation),
+            FedSenderRole::Queue => {
+                self.resolve_queue_sender(channel, &attach, &source, &federation)
+            }
         };
         let (queue, filter, kind) = match resolved {
             Ok(r) => r,
@@ -2638,13 +2640,16 @@ impl Conn {
             .and_then(|p| p.get(fed::FEDERATED_ADDRESS_SOURCE_PROPERTIES))
             .cloned();
         let prop = |key: &str| props.as_ref().and_then(|m| m.map_get(&Value::string(key)));
-        let auto_delete = prop(fed::ADDRESS_AUTO_DELETE)
+        let auto_create = prop(fed::AUTO_CREATE)
+            .and_then(Value::as_bool)
+            .unwrap_or(fed::DEFAULT_ADDRESS_AUTO_CREATE);
+        let auto_delete = prop(fed::AUTO_DELETE)
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let auto_delete_delay = prop(fed::ADDRESS_AUTO_DELETE_DELAY)
+        let auto_delete_delay = prop(fed::AUTO_DELETE_DELAY)
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let auto_delete_count = prop(fed::ADDRESS_AUTO_DELETE_MSG_COUNT)
+        let auto_delete_count = prop(fed::AUTO_DELETE_MSG_COUNT)
             .and_then(Value::as_i64)
             .unwrap_or(0);
         // The receiver's filters: its selector, and no-local.
@@ -2676,22 +2681,25 @@ impl Conn {
             None => (source_address.clone(), attach.name.clone()),
         };
         let s = self.sessions.get_mut(&channel).expect("checked");
-        let created = s
-            .server
-            .check_auto_create(&address, Some(RoutingType::Multicast))
-            .map_err(|e| {
-                if e.kind == ErrorType::SecurityException {
-                    LinkError::new(
-                        condition::UNAUTHORIZED_ACCESS,
-                        format!(
-                            "AMQ119015: not authorized to create consumer, {}",
-                            e.message
-                        ),
-                    )
-                } else {
-                    LinkError::new(condition::INTERNAL_ERROR, e.message)
-                }
-            })?;
+        let created = if auto_create {
+            s.server
+                .check_auto_create(&address, Some(RoutingType::Multicast))
+                .map_err(|e| {
+                    if e.kind == ErrorType::SecurityException {
+                        LinkError::new(
+                            condition::UNAUTHORIZED_ACCESS,
+                            format!(
+                                "AMQ119015: not authorized to create consumer, {}",
+                                e.message
+                            ),
+                        )
+                    } else {
+                        LinkError::new(condition::INTERNAL_ERROR, e.message)
+                    }
+                })?
+        } else {
+            saranga_server::postoffice::AutoCreate::Existed
+        };
         let info = self.broker.post_office().address_info(&address);
         if created == saranga_server::postoffice::AutoCreate::NotFound || info.is_none() {
             federation.register_missing_address(&address);
@@ -2745,20 +2753,77 @@ impl Conn {
     }
 
     /// `AMQPFederationQueueSenderController.createServerConsumer`: the
-    /// queue, which must be there.
+    /// queue, auto-created if requested and permitted.
     fn resolve_queue_sender(
         &mut self,
         channel: u16,
+        attach: &Attach,
         source: &Source,
         federation: &Federation,
     ) -> Result<(String, Option<String>, FedSenderKind), LinkError> {
+        let props = attach
+            .properties
+            .as_ref()
+            .and_then(|p| p.get(fed::FEDERATED_QUEUE_SOURCE_PROPERTIES))
+            .cloned();
+        let prop = |key: &str| props.as_ref().and_then(|m| m.map_get(&Value::string(key)));
+        let auto_create = prop(fed::AUTO_CREATE)
+            .and_then(Value::as_bool)
+            .unwrap_or(fed::DEFAULT_QUEUE_AUTO_CREATE);
+        let auto_delete = prop(fed::AUTO_DELETE)
+            .and_then(Value::as_bool)
+            .unwrap_or(fed::DEFAULT_QUEUE_AUTO_DELETE);
+        let auto_delete_delay = prop(fed::AUTO_DELETE_DELAY)
+            .and_then(Value::as_i64)
+            .unwrap_or(fed::DEFAULT_QUEUE_AUTO_DELETE_DELAY);
+        let auto_delete_count = prop(fed::AUTO_DELETE_MSG_COUNT)
+            .and_then(Value::as_i64)
+            .unwrap_or(fed::DEFAULT_QUEUE_AUTO_DELETE_MSG_COUNT);
+        let routing = source_routing_type(source);
         let source_address = source.address.clone().unwrap_or_default();
         let (address, queue) = match source_address.split_once("::") {
             Some((a, q)) => (Some(a.to_owned()), q.to_owned()),
             None => (None, source_address.clone()),
         };
         let s = self.sessions.get_mut(&channel).expect("checked");
-        let q = s.server.queue_query(&queue);
+        let mut q = s.server.queue_query(&queue);
+        if !q.exists && auto_create {
+            let target_address = address.as_deref().unwrap_or(queue.as_str());
+            let settings = self.broker.post_office().settings(target_address);
+            let addr_exists = self
+                .broker
+                .post_office()
+                .address_info(target_address)
+                .is_some_and(|i| i.routing_types.contains(routing));
+            if settings.auto_create_queues && (addr_exists || settings.auto_create_addresses) {
+                let mut spec =
+                    saranga_server::postoffice::QueueSpec::new(queue.as_str(), target_address);
+                spec.routing_type = Some(routing);
+                spec.auto_create_address = Some(settings.auto_create_addresses);
+                spec.max_consumers = Some(-1);
+                spec.purge_on_no_consumers = Some(false);
+                spec.durable = true;
+                spec.auto_created = true;
+                spec.auto_delete = Some(auto_delete);
+                spec.auto_delete_delay = Some(auto_delete_delay);
+                spec.auto_delete_message_count = Some(auto_delete_count);
+                match s.server.create_queue(spec) {
+                    Ok(_) => {}
+                    Err(e) if e.kind == ErrorType::QueueExists => {}
+                    Err(e) if e.kind == ErrorType::SecurityException => {
+                        return Err(LinkError::new(
+                            condition::UNAUTHORIZED_ACCESS,
+                            format!(
+                                "AMQ119015: not authorized to create consumer, {}",
+                                e.message
+                            ),
+                        ));
+                    }
+                    Err(e) => return Err(LinkError::new(condition::INTERNAL_ERROR, e.message)),
+                }
+                q = s.server.queue_query(&queue);
+            }
+        }
         if !q.exists {
             federation.register_missing_queue(&queue);
             return Err(LinkError::new(

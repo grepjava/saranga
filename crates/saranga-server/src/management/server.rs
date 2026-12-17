@@ -12,7 +12,7 @@ use saranga_config::HaPolicy;
 
 /// The Artemis release whose management interface Saranga answers as
 /// (`getVersion`); see COMPAT.md.
-pub const VERSION: &str = "2.57.0";
+pub const VERSION: &str = "2.58.0";
 
 /// `TimeUtils.printDuration`.
 pub fn print_duration(millis: i64) -> String {
@@ -269,7 +269,22 @@ pub(super) async fn attribute(
                     Json::object()
                         .with("name", a.name.clone())
                         .with("factoryClassName", "org.apache.activemq.artemis.core.remoting.impl.netty.NettyAcceptorFactory")
-                        .with("params", Json::Object(a.params.iter().map(|(k, v)| (k.clone(), Json::from(v.clone()))).collect()))
+                        .with(
+                            "params",
+                            Json::Object(
+                                a.params
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        let val = if super::is_password_key(k) {
+                                            Json::from("****")
+                                        } else {
+                                            Json::from(v.clone())
+                                        };
+                                        (k.clone(), val)
+                                    })
+                                    .collect(),
+                            ),
+                        )
                 })
                 .collect();
             if name == "AcceptorsAsJSON" {

@@ -308,6 +308,7 @@ address_settings! {
     default_group_buckets: i32,
     default_group_first_key: String,
     redistribution_delay: i64,
+    preserve_delivery_count_on_redistribution: bool,
     send_to_dla_on_no_route: bool,
     slow_consumer_threshold: i64,
     slow_consumer_threshold_measurement_unit: SlowConsumerThresholdMeasurementUnit,
@@ -392,6 +393,7 @@ impl AddressSettings {
     pub const DEFAULT_CONFIG_DELETE_ADDRESSES: DeletionPolicy = DeletionPolicy::Off;
     pub const DEFAULT_CONFIG_DELETE_DIVERTS: DeletionPolicy = DeletionPolicy::Off;
     pub const DEFAULT_REDISTRIBUTION_DELAY: i64 = -1;
+    pub const DEFAULT_PRESERVE_DELIVERY_COUNT_ON_REDISTRIBUTION: bool = false;
     pub const DEFAULT_AUTO_CREATE_EXPIRY_RESOURCES: bool = false;
     pub const DEFAULT_EXPIRY_QUEUE_PREFIX: &str = "EXP.";
     pub const DEFAULT_EXPIRY_QUEUE_SUFFIX: &str = "";
@@ -468,6 +470,8 @@ getters! {
     default_group_rebalance_pause_dispatch: bool = Self::DEFAULT_GROUP_REBALANCE_PAUSE_DISPATCH;
     default_group_buckets: i32 = Self::DEFAULT_GROUP_BUCKETS;
     redistribution_delay: i64 = Self::DEFAULT_REDISTRIBUTION_DELAY;
+    preserve_delivery_count_on_redistribution: bool =
+        Self::DEFAULT_PRESERVE_DELIVERY_COUNT_ON_REDISTRIBUTION;
     send_to_dla_on_no_route: bool = Self::DEFAULT_SEND_TO_DLA_ON_NO_ROUTE;
     slow_consumer_threshold: i64 = Self::DEFAULT_SLOW_CONSUMER_THRESHOLD;
     slow_consumer_threshold_measurement_unit: SlowConsumerThresholdMeasurementUnit =

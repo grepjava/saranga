@@ -15,8 +15,8 @@ use saranga_message::CoreMessage;
 use saranga_paging::{PagedBody, page_id_of, read_page};
 use saranga_storage::RecordCodec;
 use saranga_storage::codec::{
-    CursorAckRecordEncoding, PageTransactionEncoding, PersistentAddressBindingEncoding,
-    PersistentQueueBindingEncoding, RefEncoding,
+    CursorAckRecordEncoding, PageTransactionEncoding, PersistedDivertConfiguration,
+    PersistentAddressBindingEncoding, PersistentQueueBindingEncoding, RefEncoding,
 };
 use saranga_storage::message::{LargeMessageRecord, PersistedMessage};
 use saranga_storage::{ids, java};
@@ -67,6 +67,8 @@ pub fn run(args: ExportArgs) -> anyhow::Result<()> {
         queue_order: Vec::new(),
         address_bindings: HashMap::new(),
         address_order: Vec::new(),
+        divert_bindings: HashMap::new(),
+        divert_order: Vec::new(),
         messages: BTreeMap::new(),
         refs: HashMap::new(),
         cursor_acks: HashMap::new(),
@@ -100,6 +102,8 @@ fn from_tables(
         queue_order: Vec::new(),
         address_bindings: HashMap::new(),
         address_order: Vec::new(),
+        divert_bindings: HashMap::new(),
+        divert_order: Vec::new(),
         messages: BTreeMap::new(),
         refs: HashMap::new(),
         cursor_acks: HashMap::new(),
@@ -122,6 +126,18 @@ struct QueueBinding {
     routing_type: &'static str,
 }
 
+/// A persisted divert configuration (`PersistedDivertConfiguration`).
+struct DivertBinding {
+    name: String,
+    routing_name: String,
+    address: String,
+    forwarding_address: String,
+    exclusive: bool,
+    filter_string: String,
+    routing_type: Option<&'static str>,
+    transformer_class_name: Option<String>,
+}
+
 /// A message to export: Core, its body whole or in a large message file.
 struct Exported {
     message: CoreMessage,
@@ -141,6 +157,9 @@ struct Exporter<'a> {
     queue_order: Vec<i64>,
     address_bindings: HashMap<i64, (String, Vec<&'static str>)>,
     address_order: Vec<i64>,
+    divert_bindings: HashMap<String, DivertBinding>,
+    /// The divert names as first put (for `HashMap<String, _>` order).
+    divert_order: Vec<String>,
     messages: BTreeMap<i64, Exported>,
     /// By message: the queue IDs referring to it, as first put.
     refs: HashMap<i64, Vec<i64>>,
@@ -172,6 +191,22 @@ fn load(mut config: JournalConfig) -> anyhow::Result<Vec<RecordInfo>> {
 
 fn routing_type_name(t: u8) -> &'static str {
     if t == 1 { "ANYCAST" } else { "MULTICAST" }
+}
+
+fn component_routing_type_name(t: u8) -> Option<&'static str> {
+    match t {
+        0 => Some("MULTICAST"),
+        1 => Some("ANYCAST"),
+        2 => Some("STRIP"),
+        3 => Some("PASS"),
+        _ => None,
+    }
+}
+
+fn jstr_or_empty(s: &Option<saranga_buffer::JString>) -> String {
+    s.as_ref()
+        .map(|j| java::utf16(j.code_units().iter().copied()))
+        .unwrap_or_default()
 }
 
 impl Exporter<'_> {
@@ -222,9 +257,38 @@ impl Exporter<'_> {
                     self.address_bindings
                         .insert(r.id, (java::simple_string(&b.name), types));
                 }
+                ids::DIVERT_RECORD => {
+                    self.add_divert(&r.data, r.id)?;
+                }
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn add_divert(&mut self, data: &[u8], id: i64) -> anyhow::Result<()> {
+        let d = PersistedDivertConfiguration::decode(data)
+            .with_context(|| format!("divert binding {id}"))?;
+        let name = jstr_or_empty(&d.name);
+        if !self.divert_bindings.contains_key(&name) {
+            self.divert_order.push(name.clone());
+        }
+        self.divert_bindings.insert(
+            name.clone(),
+            DivertBinding {
+                name,
+                routing_name: jstr_or_empty(&d.routing_name),
+                address: jstr_or_empty(&d.address),
+                forwarding_address: jstr_or_empty(&d.forwarding_address),
+                exclusive: d.exclusive,
+                filter_string: jstr_or_empty(&d.filter_string),
+                routing_type: component_routing_type_name(d.routing_type),
+                transformer_class_name: d
+                    .transformer
+                    .as_ref()
+                    .map(|t| java::utf16(t.class_name.code_units().iter().copied())),
+            },
+        );
         Ok(())
     }
 
@@ -259,6 +323,13 @@ impl Exporter<'_> {
                     routing_type: routing_type_name(u8::from(!q.multicast)),
                 },
             );
+        }
+        for r in tables
+            .config
+            .iter()
+            .filter(|r| r.tx.is_none() && r.record_type == i16::from(ids::DIVERT_RECORD))
+        {
+            self.add_divert(&r.data, r.id)?;
         }
         for m in tables.messages.iter().filter(|m| m.tx.is_none()) {
             if let Some(body) = &m.body {
@@ -460,6 +531,31 @@ impl Exporter<'_> {
             self.xml.attr("name", &b.name)?;
             self.xml.attr("id", &id.to_string())?;
             self.xml.attr("routing-type", b.routing_type)?;
+        }
+        let divert_hashes: Vec<i32> = self
+            .divert_order
+            .iter()
+            .map(|name| {
+                let units: Vec<u16> = name.encode_utf16().collect();
+                java::string_hash(&units)
+            })
+            .collect();
+        for i in java::hash_map_order(&divert_hashes, None) {
+            let d = &self.divert_bindings[&self.divert_order[i]];
+            self.xml.empty("divert-binding")?;
+            self.xml.attr("name", &d.name)?;
+            self.xml.attr("routing-name", &d.routing_name)?;
+            self.xml.attr("address", &d.address)?;
+            self.xml.attr("forwarding-address", &d.forwarding_address)?;
+            self.xml
+                .attr("exclusive", if d.exclusive { "true" } else { "false" })?;
+            self.xml.attr("filter-string", &d.filter_string)?;
+            if let Some(rt) = d.routing_type {
+                self.xml.attr("routing-type", rt)?;
+            }
+            if let Some(cls) = &d.transformer_class_name {
+                self.xml.attr("transformer-class-name", cls)?;
+            }
         }
         self.xml.end()?;
         Ok(())

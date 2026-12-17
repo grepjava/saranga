@@ -742,6 +742,10 @@ fn cluster(
         "clusterNotificationAttempts" => c.cluster_notification_attempts = int(v),
         "clientId" => c.client_id = Some(v.to_owned()),
         "topologyScannerAttempts" => c.topology_scanner_attempts = int(v),
+        "scaleDownReaperPeriod" => c.scale_down_reaper_period = long(v)?,
+        "scaleDownReaperGraceTicks" => c.scale_down_reaper_grace_ticks = int(v),
+        "scaleDownReaperMaxAttempts" => c.scale_down_reaper_max_attempts = int(v),
+        "treatDisconnectAsPermanent" => c.treat_disconnect_as_permanent = boolean(v),
         other => return Err(format!("{other} is not a cluster connection property")),
     }
     Ok(())

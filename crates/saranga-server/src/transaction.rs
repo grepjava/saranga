@@ -182,11 +182,16 @@ impl Outcome {
     /// final, rolled-back references return to their queues, which check
     /// them for redelivery. Returns the `sync` mirror waits.
     pub fn apply(self) -> Vec<Pending> {
+        for mut r in self.held {
+            r.disarm();
+        }
         for d in self.duplicates {
             d.apply();
         }
-        drop(self.held);
-        for (q, r) in self.add {
+        for (q, mut r) in self.add {
+            if r.delivery_count == 0 {
+                crate::message::apply_redistribution_delivery_count(&q, &mut r);
+            }
             q.add_counted(r);
         }
         if self.committed {

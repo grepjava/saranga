@@ -1039,7 +1039,13 @@ impl Bridge {
             .clone()
             .or_else(|| out.core.address.as_ref().map(SimpleString::to_string_lossy))
             .unwrap_or_default();
-        let message = self.before_forward(out, &dest);
+        let embed_wire_version =
+            if link.conn.version() < saranga_core_protocol::version::ARTEMIS_2_58_0 {
+                1
+            } else {
+                message::default_amqp_embed_wire_version()
+            };
+        let message = self.before_forward(out, &dest, embed_wire_version);
         let plugins = self
             .broker
             .upgrade()
@@ -1088,7 +1094,7 @@ impl Bridge {
     /// `beforeForward`: a copy keeping the message's ID, with the bridge's
     /// duplicate ID, address and routing type, transformed, and another
     /// protocol's message embedded in a Core one.
-    fn before_forward(&self, out: Outgoing, dest: &str) -> CoreMessage {
+    fn before_forward(&self, out: Outgoing, dest: &str, embed_wire_version: u8) -> CoreMessage {
         let mut core = out.core.clone();
         // ClusterConnectionBridge.beforeForward: of the queue IDs each
         // bridge's binding added, only this bridge's go on, as the IDs the
@@ -1146,7 +1152,12 @@ impl Bridge {
             None => core,
             Some(native) => {
                 let native = native.updated(&out.core, &core);
-                embed(native.as_ref(), out.large.as_deref(), out.message_id)
+                embed(
+                    native.as_ref(),
+                    out.large.as_deref(),
+                    out.message_id,
+                    embed_wire_version,
+                )
             }
         }
     }
@@ -1227,7 +1238,9 @@ impl Bridge {
         // ClusterConnectionBridge.fail and tryScheduleRetryReconnect.
         match &self.cluster {
             None => false,
-            Some(l) => l.fail(e.kind() == Some(ErrorType::Disconnected)),
+            Some(l) => l.fail(
+                e.kind() == Some(ErrorType::Disconnected) && l.treat_disconnect_as_permanent(),
+            ),
         }
     }
 
@@ -1319,8 +1332,10 @@ fn embed(
     native: &dyn message::NativeMessage,
     large: Option<&crate::large::LargeBody>,
     message_id: i64,
+    embed_wire_version: u8,
 ) -> CoreMessage {
-    let encoding = saranga_storage::RecordCodec::encode(&native.persisted());
+    let encoding =
+        saranga_storage::RecordCodec::encode(&native.persisted_for_wire(embed_wire_version));
     let view = native.view();
     let mut core = CoreMessage {
         message_id,

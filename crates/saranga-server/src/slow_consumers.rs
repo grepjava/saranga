@@ -214,6 +214,14 @@ fn reap(
     let threshold = reaper.threshold();
     let queue_threshold = threshold * consumer_count as f32;
     if queue_rate < queue_threshold && (queue_messages as f32) < queue_threshold {
+        // Refresh consumer rates during idle cycles so stale idle time does
+        // not accumulate in the denominator (ARTEMIS-6222).
+        for c in entries.iter().filter(|c| c.queue.id() == q.id()) {
+            rates
+                .entry((c.session.clone(), c.id))
+                .or_insert_with(|| Rate::new(c.created))
+                .take(c.metrics.acknowledged());
+        }
         return;
     }
     for c in entries.iter().filter(|c| c.queue.id() == q.id()) {

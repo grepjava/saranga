@@ -4,7 +4,7 @@
 # published, so we build it ourselves. Needs Docker; no local JDK or Maven.
 set -euo pipefail
 
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/reference/activemq-artemis"
 IMAGE="saranga/artemis-ref:$VERSION"

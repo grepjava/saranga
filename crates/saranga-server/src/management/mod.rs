@@ -120,7 +120,7 @@ impl Default for ManagementConfig {
             message_counter_sample_period: 10_000,
             message_counter_max_day_history: 10,
             rbac_prefix: None,
-            view_permission: view_permission("^(get|is|count|list|browse|query).*$"),
+            view_permission: view_permission("^(get|is|count|list|browse|query|canInvoke).*$"),
             name: "localhost".to_owned(),
             file: None,
             file_path: None,
@@ -682,6 +682,16 @@ fn store_result(reply: &mut CoreMessage, result: Json) {
     reply.body = w.into_vec().into();
 }
 
+pub(super) fn is_password_key(key: &str) -> bool {
+    key.to_ascii_lowercase().contains("password")
+}
+
+/// `TransportConfiguration.redact`: values of keys containing `"password"`
+/// (ASCII case-insensitive) are replaced with `"****"`.
+pub(super) fn redact_param<'a>(key: &str, value: &'a str) -> &'a str {
+    if is_password_key(key) { "****" } else { value }
+}
+
 /// `DivertControl`'s attributes.
 /// `AcceptorControl`'s attributes.
 fn acceptor_attribute(broker: &Broker, name: &str, attr: &str) -> Option<Json> {
@@ -694,7 +704,7 @@ fn acceptor_attribute(broker: &Broker, name: &str, attr: &str) -> Option<Json> {
             params.sort();
             let mut m = Json::object();
             for (k, v) in params {
-                m.put(k, v.clone());
+                m.put(k, redact_param(k, v));
             }
             m
         }
@@ -1034,5 +1044,110 @@ pub async fn router_target(broker: &Broker, router: &str, key: Option<&str>) -> 
     match key {
         Some(key) => Ok(r.target_composite(key).await),
         None => Err("java.lang.NullPointerException".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::postoffice::SelectorFilters;
+    use crate::{Acceptor, BrokerConfig};
+
+    #[tokio::test]
+    async fn acceptor_passwords_are_redacted_and_defaults_updated() {
+        assert_eq!(VERSION, "2.58.0");
+        let pattern = ManagementConfig::default().view_permission.unwrap();
+        assert!(pattern.is_match("canInvoke"));
+        assert!(pattern.is_match("canInvokeSomething"));
+        assert!(pattern.is_match("getVersion"));
+        assert!(!pattern.is_match("sendMessage"));
+
+        assert_eq!(redact_param("keyStorePassword", "secret1"), "****");
+        assert_eq!(redact_param("TRUSTSTORE_PASSWORD", "secret2"), "****");
+        assert_eq!(redact_param("customPasswordParam", "secret3"), "****");
+        assert_eq!(redact_param("host", "0.0.0.0"), "0.0.0.0");
+
+        let file = saranga_config::BrokerConfig::parse(
+            r#"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+                 <persistence-enabled>false</persistence-enabled>
+                 <acceptors>
+                   <acceptor name="tls">tcp://127.0.0.1:0?sslEnabled=true;keyStorePassword=s1;trustStorePassword=s2;host=127.0.0.1</acceptor>
+                 </acceptors>
+               </core></configuration>"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            BrokerConfig::from_file_config(&file, Arc::new(SelectorFilters), dir.path()).unwrap();
+        let broker = Broker::start(config).await.unwrap();
+
+        let mut acceptor = Acceptor {
+            name: "tls".to_owned(),
+            ..Acceptor::default()
+        };
+        acceptor
+            .params
+            .insert("keyStorePassword".to_owned(), "s1".to_owned());
+        acceptor
+            .params
+            .insert("TRUSTSTORE_PASSWORD".to_owned(), "s2".to_owned());
+        acceptor
+            .params
+            .insert("host".to_owned(), "127.0.0.1".to_owned());
+        broker
+            .add_acceptor("tls", "127.0.0.1:0", acceptor)
+            .await
+            .unwrap();
+
+        let params = acceptor_attribute(&broker, "tls", "Parameters").unwrap();
+        assert_eq!(
+            params.get("keyStorePassword").and_then(Json::as_str),
+            Some("****")
+        );
+        assert_eq!(
+            params.get("TRUSTSTORE_PASSWORD").and_then(Json::as_str),
+            Some("****")
+        );
+        assert_eq!(params.get("host").and_then(Json::as_str), Some("127.0.0.1"));
+
+        let acceptors = server::attribute(broker.management(), &broker, "Acceptors")
+            .await
+            .unwrap()
+            .unwrap();
+        let Json::Array(arr) = acceptors else {
+            panic!("expected Acceptors array");
+        };
+        assert_eq!(arr.len(), 1);
+        let p = arr[0].get("params").unwrap();
+        assert_eq!(
+            p.get("keyStorePassword").and_then(Json::as_str),
+            Some("****")
+        );
+        assert_eq!(
+            p.get("trustStorePassword").and_then(Json::as_str),
+            Some("****")
+        );
+        assert_eq!(p.get("host").and_then(Json::as_str), Some("127.0.0.1"));
+
+        let as_json = server::attribute(broker.management(), &broker, "AcceptorsAsJSON")
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed = Json::parse(as_json.as_str().unwrap()).unwrap();
+        let Json::Array(arr) = parsed else {
+            panic!("expected AcceptorsAsJSON array");
+        };
+        let p = arr[0].get("params").unwrap();
+        assert_eq!(
+            p.get("keyStorePassword").and_then(Json::as_str),
+            Some("****")
+        );
+        assert_eq!(
+            p.get("trustStorePassword").and_then(Json::as_str),
+            Some("****")
+        );
+        assert_eq!(p.get("host").and_then(Json::as_str), Some("127.0.0.1"));
+
+        broker.stop().unwrap();
     }
 }

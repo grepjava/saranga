@@ -627,10 +627,6 @@ struct TempResource {
     queue: bool,
 }
 
-/// The most a frame may be before the connection logs in: its wire format
-/// and connection info, with room to spare.
-const MAX_FRAME_BEFORE_LOGIN: usize = 64 * 1024;
-
 struct Connection {
     broker: Arc<Broker>,
     manager: Arc<Manager>,
@@ -642,10 +638,6 @@ struct Connection {
     remote: String,
     local: String,
     in_wf: WireFormat,
-    /// What is left to drop of a frame larger than the wire format allows,
-    /// and the size it declared: its bytes are dropped as they come rather
-    /// than held, and the client told once the frame has passed.
-    oversized: Option<(usize, i64)>,
     /// The `ConnectionInfo` that logged in (`state`).
     info: Option<ConnectionInfo>,
     authenticated: Authenticated,
@@ -660,6 +652,8 @@ struct Connection {
     no_local: Arc<AtomicBool>,
     dont_send_response: bool,
     destroyed: bool,
+    /// `delayed_stop` was scheduled: stop reading further frames during the delay window.
+    stopping: bool,
     /// The socket is read (`autoRead`): a full address under BLOCK stops
     /// the reads of a producer that does not wait for answers.
     auto_read: bool,
@@ -725,7 +719,6 @@ pub async fn serve(broker: Arc<Broker>, manager: Arc<Manager>, c: Accepted) {
         remote,
         local,
         in_wf: WireFormat::new(crate::codec::DEFAULT_WIRE_VERSION),
-        oversized: None,
         info: None,
         authenticated: Authenticated::default(),
         internal: None,
@@ -739,6 +732,7 @@ pub async fn serve(broker: Arc<Broker>, manager: Arc<Manager>, c: Accepted) {
         no_local: Arc::new(AtomicBool::new(false)),
         dont_send_response: false,
         destroyed: false,
+        stopping: false,
         auto_read: true,
         handling: None,
         ttl_disabled: false,
@@ -926,41 +920,30 @@ impl Connection {
         let mut at = 0;
         let mut keep_going = true;
         loop {
-            if let Some((left, size)) = self.oversized {
-                let dropped = left.min(buf.len() - at);
-                at += dropped;
-                if dropped < left {
-                    self.oversized = Some((left - dropped, size));
-                    break;
-                }
-                self.oversized = None;
-                let e = crate::codec::CodecError::FrameSize(size, self.in_wf.max_frame_size);
-                self.send_exception(0, &OwError::io(e.to_string()));
+            if self.stopping {
+                at = buf.len();
+                break;
             }
             if buf.len() - at < 4 {
                 break;
             }
             let size = i32::from_be_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
-            if size < 0 {
-                keep_going = false;
-                break;
-            }
-            // Before it logs in, a client sends only its wire format and
-            // connection info: a frame larger than those could be closes the
-            // connection. After, one larger than the wire format allows is
-            // refused, as unmarshalling it would be, without being held.
-            if self.info.is_none() && size as usize > MAX_FRAME_BEFORE_LOGIN {
+            if size < 1 {
                 tracing::debug!(
                     remote = self.remote,
-                    "OpenWire frame of {size} bytes before login; closing"
+                    "Openwire frame size: {size} is lower than the minimum allowed value: 1"
                 );
                 keep_going = false;
                 break;
             }
-            if self.in_wf.max_frame_size_enabled && i64::from(size) > self.in_wf.max_frame_size {
-                at += 4;
-                self.oversized = Some((size as usize, i64::from(size)));
-                continue;
+            let limit = self.active_max_frame_size();
+            if size as usize > limit {
+                tracing::debug!(
+                    remote = self.remote,
+                    "Openwire frame size: {size} exceeds maximum allowed value: {limit}"
+                );
+                keep_going = false;
+                break;
             }
             let end = at + 4 + size as usize;
             if buf.len() < end {
@@ -983,6 +966,23 @@ impl Connection {
         }
         buf.drain(..at);
         keep_going
+    }
+
+    /// Active maximum frame size (`OpenWireFrameParser.getMaxFrameSize`):
+    /// `openwireInitialMaxFrameSize` until `ConnectionInfo` succeeds, then
+    /// `openwireMaxFrameSize` (or any lower negotiated `WireFormat.max_frame_size`).
+    fn active_max_frame_size(&self) -> usize {
+        if self.info.is_none() {
+            self.manager.settings.initial_max_frame_size
+        } else {
+            let mut limit = self.manager.settings.max_frame_size;
+            if self.in_wf.max_frame_size_enabled
+                && let Ok(wf_limit) = usize::try_from(self.in_wf.max_frame_size)
+            {
+                limit = limit.min(wf_limit);
+            }
+            limit
+        }
     }
 
     /// `act`. False when the connection must close.
@@ -1136,8 +1136,11 @@ impl Connection {
         self.out.send(&exception_response(correlation_id, e));
     }
 
-    /// `delayedStop`: the connection fails two seconds later.
-    fn delayed_stop(&self) {
+    /// `delayedStop`: stop reading further frames and fail the connection two
+    /// seconds later (`disableAutoRead()` before `delayedStop`).
+    fn delayed_stop(&mut self) {
+        self.stopping = true;
+        self.auto_read = false;
         let events = self.events.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(2000)).await;
@@ -1757,7 +1760,12 @@ impl Connection {
             ..Default::default()
         };
         let mut wf = WireFormat::new(crate::codec::DEFAULT_WIRE_VERSION);
-        let mut core = match convert::inbound(&msg, &mut wf, now) {
+        let mut core = match convert::inbound(
+            &msg,
+            &mut wf,
+            now,
+            self.manager.settings.max_inflated_message_data_size,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("error firing advisory on {name}: {e}");
@@ -2019,7 +2027,8 @@ impl Connection {
         if dest.is_composite() {
             msg.original_destination = Some(dest.clone());
         }
-        let mut core = convert::inbound(&msg, &mut session.wf, now)?;
+        let max_inflated = self.manager.settings.max_inflated_message_data_size;
+        let mut core = convert::inbound(&msg, &mut session.wf, now, max_inflated)?;
         core.properties.insert(
             CONNECTION_ID_PROPERTY.into(),
             match &client_id {
@@ -2196,7 +2205,7 @@ impl Connection {
 
     /// `restoreAutoRead`: the socket is read again, and the TTL checked.
     fn restore_auto_read(&mut self) {
-        if !self.auto_read {
+        if !self.auto_read && !self.stopping {
             self.auto_read = true;
             self.ttl_disabled = false;
         }

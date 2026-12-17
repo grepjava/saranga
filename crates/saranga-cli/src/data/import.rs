@@ -13,6 +13,7 @@ use saranga_client::{
     CoreMessage, MessageExt, PropertyValue, QueueConfiguration, RoutingType, Session,
     SessionOptions, SimpleString, message_type,
 };
+use saranga_server::management::json::Json;
 use saranga_storage::java;
 
 use super::xml::{Event, Reader, is_white_space};
@@ -162,6 +163,7 @@ impl<R: std::io::BufRead> Importer<'_, R> {
                     "binding" => self.old_binding(&attributes).await?,
                     "queue-binding" => self.bind_queue(&attributes).await?,
                     "address-binding" => self.bind_address(&attributes).await?,
+                    "divert-binding" => self.bind_divert(&attributes).await?,
                     "message" => self.process_message(&attributes).await?,
                     _ => {}
                 },
@@ -290,6 +292,25 @@ impl<R: std::io::BufRead> Importer<'_, R> {
             self.session.create_queue(config).await?;
         }
         self.address_map.insert(name, address);
+        Ok(())
+    }
+
+    /// `bindDivert`: re-create a divert via `createDivert(String)` on `broker`.
+    async fn bind_divert(&mut self, a: &[(String, String)]) -> anyhow::Result<()> {
+        let (name, json) = divert_config_json(a)?;
+        let reply = self
+            .requestor
+            .invoke("broker", "createDivert", vec![Json::from(json)])
+            .await?;
+        if !reply.succeeded {
+            tracing::debug!("Failed to create divert {name}: {}", reply.string());
+        } else {
+            tracing::debug!(
+                "Created divert(name={name}, address={}, forwardingAddress={})",
+                attribute(a, "address").unwrap_or_default(),
+                attribute(a, "forwarding-address").unwrap_or_default()
+            );
+        }
         Ok(())
     }
 
@@ -489,4 +510,173 @@ fn body<R: std::io::BufRead>(reader: &mut Reader<R>, text: bool) -> anyhow::Resu
 /// `String.trim`: without the characters up to U+0020 at either end.
 fn java_trim(s: &str) -> &str {
     s.trim_matches(|c: char| c <= ' ')
+}
+
+/// Builds the `DivertConfiguration.toJSON()` payload from a `<divert-binding>`
+/// element's attributes.
+pub(super) fn divert_config_json(a: &[(String, String)]) -> anyhow::Result<(String, String)> {
+    let name = attribute(a, "name").unwrap_or_default().to_owned();
+    let routing_name = attribute(a, "routing-name").unwrap_or_default();
+    let address = attribute(a, "address").unwrap_or_default();
+    let forwarding_address = attribute(a, "forwarding-address").unwrap_or_default();
+    let exclusive = attribute(a, "exclusive").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let filter_string = attribute(a, "filter-string").unwrap_or_default();
+    let routing_type = attribute(a, "routing-type");
+    let transformer_class_name = attribute(a, "transformer-class-name");
+
+    if let Some(rt) = routing_type
+        && !matches!(rt, "ANYCAST" | "MULTICAST" | "STRIP" | "PASS")
+    {
+        bail!("No enum constant ComponentConfigurationRoutingType.{rt}");
+    }
+
+    let mut obj = Json::object();
+    obj.put("name", name.as_str());
+    if !routing_name.is_empty() {
+        obj.put("routing-name", routing_name);
+    }
+    obj.put("address", address);
+    obj.put("forwarding-address", forwarding_address);
+    obj.put("exclusive", exclusive);
+    if !filter_string.is_empty() {
+        obj.put("filter-string", filter_string);
+    }
+    if let Some(rt) = routing_type {
+        obj.put("routing-type", rt);
+    }
+    if let Some(cls) = transformer_class_name {
+        let mut transformer = Json::object();
+        transformer.put("class-name", cls);
+        obj.put("transformer-configuration", transformer);
+    }
+    Ok((name, obj.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::xml::{Event, Reader};
+    use saranga_buffer::JString;
+    use saranga_journal::{Journal, JournalConfig};
+    use saranga_storage::RecordCodec;
+    use saranga_storage::codec::{PersistedDivertConfiguration, TransformerConfiguration};
+    use saranga_storage::ids;
+
+    #[test]
+    fn divert_export_import_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let bindings_dir = dir.path().join("bindings");
+        let journal_dir = dir.path().join("journal");
+        let paging_dir = dir.path().join("paging");
+        let large_dir = dir.path().join("large-messages");
+        std::fs::create_dir_all(&bindings_dir).unwrap();
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::create_dir_all(&paging_dir).unwrap();
+        std::fs::create_dir_all(&large_dir).unwrap();
+
+        let divert = PersistedDivertConfiguration {
+            name: Some(JString::from("myDivert")),
+            address: Some(JString::from("mySourceAddress")),
+            forwarding_address: Some(JString::from("myForwardAddress")),
+            routing_name: Some(JString::from("myRoutingName")),
+            exclusive: true,
+            filter_string: Some(JString::from("myProp = 'hello'")),
+            routing_type: 2, // STRIP
+            transformer: Some(TransformerConfiguration {
+                class_name: JString::from("org.example.MyTransformer"),
+                properties: Vec::new(),
+            }),
+        };
+        let mut cfg = JournalConfig::bindings(&bindings_dir);
+        cfg.pool_size = 2;
+        let journal = Journal::open(cfg).unwrap();
+        journal.load_all().unwrap();
+        journal
+            .append_add(10, ids::DIVERT_RECORD, divert.encode(), true, None)
+            .unwrap();
+        journal.stop().unwrap();
+
+        #[derive(clap::Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: crate::data::export::ExportArgs,
+        }
+        let xml_path = dir.path().join("export.xml");
+        let export_args = <Wrap as clap::Parser>::parse_from([
+            "exp",
+            "--bindings",
+            bindings_dir.to_str().unwrap(),
+            "--journal",
+            journal_dir.to_str().unwrap(),
+            "--paging",
+            paging_dir.to_str().unwrap(),
+            "--large-messages",
+            large_dir.to_str().unwrap(),
+            "--output",
+            xml_path.to_str().unwrap(),
+        ])
+        .args;
+        crate::data::export::run(export_args).unwrap();
+
+        let xml = std::fs::read_to_string(&xml_path).unwrap();
+        assert!(xml.contains("<divert-binding "), "{xml}");
+        assert!(xml.contains("name=\"myDivert\""), "{xml}");
+        assert!(xml.contains("routing-name=\"myRoutingName\""), "{xml}");
+        assert!(xml.contains("address=\"mySourceAddress\""), "{xml}");
+        assert!(
+            xml.contains("forwarding-address=\"myForwardAddress\""),
+            "{xml}"
+        );
+        assert!(xml.contains("exclusive=\"true\""), "{xml}");
+        assert!(xml.contains("filter-string=\"myProp = 'hello'\""), "{xml}");
+        assert!(xml.contains("routing-type=\"STRIP\""), "{xml}");
+        assert!(
+            xml.contains("transformer-class-name=\"org.example.MyTransformer\""),
+            "{xml}"
+        );
+
+        let mut reader = Reader::new(std::io::Cursor::new(xml.as_bytes()));
+        let mut found = None;
+        loop {
+            match reader.next_event().unwrap() {
+                Event::Eof => break,
+                Event::Start { name, attributes } if name == "divert-binding" => {
+                    found = Some(divert_config_json(&attributes).unwrap());
+                }
+                _ => {}
+            }
+        }
+        let (divert_name, json_str) = found.expect("divert-binding element");
+        assert_eq!(divert_name, "myDivert");
+        let parsed = Json::parse(&json_str).unwrap();
+        assert_eq!(parsed.get("name").and_then(Json::as_str), Some("myDivert"));
+        assert_eq!(
+            parsed.get("routing-name").and_then(Json::as_str),
+            Some("myRoutingName")
+        );
+        assert_eq!(
+            parsed.get("address").and_then(Json::as_str),
+            Some("mySourceAddress")
+        );
+        assert_eq!(
+            parsed.get("forwarding-address").and_then(Json::as_str),
+            Some("myForwardAddress")
+        );
+        assert_eq!(parsed.get("exclusive"), Some(&Json::Bool(true)));
+        assert_eq!(
+            parsed.get("filter-string").and_then(Json::as_str),
+            Some("myProp = 'hello'")
+        );
+        assert_eq!(
+            parsed.get("routing-type").and_then(Json::as_str),
+            Some("STRIP")
+        );
+        assert_eq!(
+            parsed
+                .get("transformer-configuration")
+                .and_then(|t| t.get("class-name"))
+                .and_then(Json::as_str),
+            Some("org.example.MyTransformer")
+        );
+    }
 }

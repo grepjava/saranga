@@ -28,12 +28,10 @@ use tokio::sync::mpsc;
 use crate::convert;
 use crate::decoder::{self, DecodeError, Rules};
 
-/// The most a frame may be before the connection logs in: a CONNECT
-/// with its headers.
-pub const MAX_FRAME_BEFORE_LOGIN: usize = 64 * 1024;
-/// The most a frame may be once logged in (ActiveMQ's default
-/// `maxFrameSize`).
-pub const MAX_FRAME: usize = 100 * 1024 * 1024;
+/// The default most a frame may be before the connection logs in (`stompInitialMaxFrameSize`).
+pub const MAX_FRAME_BEFORE_LOGIN: usize = crate::DEFAULT_INITIAL_MAX_FRAME_SIZE;
+/// The default most a frame may be once logged in (`stompMaxFrameSize`).
+pub const MAX_FRAME: usize = crate::DEFAULT_MAX_FRAME_SIZE;
 use crate::frame::{Frame, Kind, names};
 
 /// The protocol versions (`StompVersions`).
@@ -81,6 +79,10 @@ struct Settings {
     consumer_window_size: i32,
     /// `disableStompServerHeader`.
     disable_server_header: bool,
+    /// `stompInitialMaxFrameSize`: max frame size before CONNECT/STOMP succeeds.
+    initial_max_frame_size: usize,
+    /// `stompMaxFrameSize`: max frame size after CONNECT/STOMP succeeds.
+    max_frame_size: usize,
     /// The connection TTL in milliseconds.
     ttl: i64,
     /// `connectionTtlMin` and `connectionTtlMax`.
@@ -91,7 +93,9 @@ struct Settings {
 }
 
 impl Settings {
-    fn from(acceptor: &saranga_server::Acceptor, broker: &Broker) -> Self {
+    fn try_from(acceptor: &saranga_server::Acceptor, broker: &Broker) -> Result<Self, String> {
+        let (initial_max_frame_size, max_frame_size) =
+            crate::validate_acceptor_params(&acceptor.params)?;
         let p = |k: &str| acceptor.params.get(k).map(String::as_str);
         let flag = |k: &str| p(k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let int = |keys: &[&str], default: i64| {
@@ -106,7 +110,7 @@ impl Settings {
             _ if broker.connection_ttl_override() != -1 => broker.connection_ttl_override(),
             _ => 60_000,
         };
-        Self {
+        Ok(Self {
             enable_message_id: flag("stompEnableMessageId") || flag("stomp-enable-message-id"),
             min_large_message_size: int(
                 &["stompMinLargeMessageSize", "stomp-min-large-message-size"],
@@ -121,13 +125,15 @@ impl Settings {
                 10 * 1024,
             ) as i32,
             disable_server_header: flag("disableStompServerHeader"),
+            initial_max_frame_size,
+            max_frame_size,
             ttl,
             ttl_min: int(&["connectionTtlMin"], 1000),
             ttl_max: int(&["connectionTtlMax"], i64::MAX),
             heart_beat_modifier: p("heartBeatToConnectionTtlModifier")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
-        }
+        })
     }
 }
 
@@ -647,7 +653,13 @@ struct Connection {
 
 /// Serves a STOMP connection until it closes.
 pub async fn serve(broker: Arc<Broker>, c: Accepted) {
-    let settings = Settings::from(&c.acceptor, &broker);
+    let settings = match Settings::try_from(&c.acceptor, &broker) {
+        Ok(s) => s,
+        Err(msg) => {
+            tracing::error!("{msg}");
+            return;
+        }
+    };
     let remote = c.info.remote_address.clone();
     let client = Arc::new(
         ClientConnection::new(
@@ -772,6 +784,15 @@ impl Connection {
         self.handler.kind()
     }
 
+    /// Active frame size ceiling (`StompDecoder.getCurrentMaxFrameSize`).
+    fn current_max_frame_size(&self) -> usize {
+        if self.valid {
+            self.settings.max_frame_size
+        } else {
+            self.settings.initial_max_frame_size
+        }
+    }
+
     /// Decodes and handles every complete frame in `buf`. False when the
     /// connection must close at once.
     async fn process(&mut self, buf: &mut Vec<u8>) -> bool {
@@ -779,18 +800,6 @@ impl Connection {
         let mut at = 0;
         let open = self.process_from(buf, &mut at).await;
         buf.drain(..at);
-        // What is left is a frame still arriving: it may hold only so much.
-        let limit = if self.valid {
-            MAX_FRAME
-        } else {
-            MAX_FRAME_BEFORE_LOGIN
-        };
-        if open && !self.closing && buf.len() > limit {
-            self.on_decode_error(StompError::bundle(format!(
-                "STOMP frame larger than {limit} bytes"
-            )));
-            return false;
-        }
         open
     }
 
@@ -800,7 +809,13 @@ impl Connection {
                 return true;
             }
             let rest = &buf[*at..];
-            let decoded = decoder::decode_from(self.handler.rules(), rest, &mut self.scanned);
+            let max_frame_size = self.current_max_frame_size();
+            let decoded = decoder::decode_from(
+                self.handler.rules(),
+                rest,
+                max_frame_size,
+                &mut self.scanned,
+            );
             if !matches!(decoded, Ok(None)) {
                 // A frame decoded, or an error: what follows is a new frame.
                 self.scanned = decoder::Progress::default();
@@ -811,23 +826,27 @@ impl Connection {
                     let mut frame =
                         Frame::decoded(decoded.command, Kind::V11, decoded.headers, decoded.body);
                     // `handleBuffer`: a frame an interceptor refuses is
-                    // dropped, and the frames after it wait for more bytes.
+                    // dropped, and pipelined frames after it still decode.
                     if let Some(by) = self.broker.interceptors().invoke_incoming(
                         &mut frame,
                         &self.client,
                         Log::Server,
                     ) {
                         tracing::debug!("Interceptor {by} rejected STOMP frame {}", frame.command);
-                        return true;
+                        continue;
                     }
                     self.handle_frame(frame).await;
                 }
                 Ok(None) => {
-                    // Heart-beats alone: drop them, keeping a trailing `\r`.
-                    let eols = decoder::leading_eols(rest);
-                    if eols == rest.len() {
-                        let keep = usize::from(rest.last() == Some(&b'\r'));
-                        *at += eols - keep;
+                    // Heart-beats before a frame starts: drop them, keeping a
+                    // trailing `\r` if nothing follows it yet.
+                    if !self.scanned.in_frame() {
+                        let eols = decoder::leading_eols(rest);
+                        if eols > 0 {
+                            let keep =
+                                usize::from(eols == rest.len() && rest.last() == Some(&b'\r'));
+                            *at += eols - keep;
+                        }
                     }
                     return true;
                 }
@@ -847,6 +866,18 @@ impl Connection {
                 Err(DecodeError::UndefinedEscape(seq)) => {
                     self.on_decode_error(StompError::bundle(format!(
                         "AMQ339040: Undefined escape sequence: {seq}"
+                    )));
+                    return false;
+                }
+                Err(DecodeError::FrameTooLarge(limit)) => {
+                    self.on_decode_error(StompError::bundle(format!(
+                        "AMQ339042: STOMP frame size exceeds maximum allowed {limit} bytes"
+                    )));
+                    return false;
+                }
+                Err(DecodeError::ContentLength(val)) => {
+                    self.on_decode_error(StompError::bundle(format!(
+                        "AMQ339043: STOMP frame content-length header value of {val} is invalid"
                     )));
                     return false;
                 }
@@ -1851,6 +1882,7 @@ impl Connection {
                     queue_name = format!("{client_id}.{name}");
                     if broker.post_office().queue(&queue_name).is_none() {
                         let mut spec = QueueSpec::new(queue_name.as_str(), destination.as_str());
+                        spec.routing_type = Some(RoutingType::Multicast);
                         spec.filter_string = selector.clone();
                         match session.session.create_queue(spec) {
                             Ok(_) => {}
@@ -1862,6 +1894,7 @@ impl Connection {
                 None => {
                     queue_name = uuid::Uuid::new_v4().to_string();
                     let mut spec = QueueSpec::new(queue_name.as_str(), destination.as_str());
+                    spec.routing_type = Some(RoutingType::Multicast);
                     spec.filter_string = selector.clone();
                     spec.durable = false;
                     spec.temporary = true;

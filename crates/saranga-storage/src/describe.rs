@@ -29,9 +29,37 @@ use crate::codec::*;
 use crate::ids;
 use crate::java;
 use crate::message::{LargeMessageRecord, PersistedMessage};
+use crate::table::TableOut;
 
 const BINDINGS_BANNER: &str = "B I N D I N G S  J O U R N A L";
 const MESSAGES_BANNER: &str = "M E S S A G E S   J O U R N A L";
+
+/// Metadata pre-scanned from the bindings journal (`DescribeJournal.BrokerInfo`),
+/// used to size ID/TX columns and decorate queue references.
+#[derive(Debug, Clone, Default)]
+pub struct BrokerInfo {
+    pub max_id: i64,
+    pub addresses: HashMap<i64, String>,
+    pub queues: HashMap<i64, String>,
+}
+
+impl BrokerInfo {
+    pub fn fallback() -> Self {
+        Self {
+            max_id: i64::MAX,
+            addresses: HashMap::new(),
+            queues: HashMap::new(),
+        }
+    }
+
+    pub fn id_column_size(&self) -> usize {
+        if self.max_id > 0 {
+            self.max_id.to_string().len().max(4)
+        } else {
+            8
+        }
+    }
+}
 
 /// `PrintData`'s options.
 #[derive(Debug, Clone, Default)]
@@ -44,6 +72,8 @@ pub struct PrintDataOptions {
     pub skip_bindings: bool,
     /// `--skip-journal`.
     pub skip_journal: bool,
+    /// `--ascii`: use ASCII/legacy output style instead of Unicode tables.
+    pub ascii: bool,
     /// `--max-pages`: `None` is unlimited (-1); `Some(0)` skips paging.
     pub max_pages: Option<u32>,
     /// Prints the page files (`saranga_paging::print::print_pages`); without
@@ -52,7 +82,7 @@ pub struct PrintDataOptions {
 }
 
 /// `PrintData.printPages`: (out, paging directory, messages journal,
-/// bindings journal, safe, max pages).
+/// bindings journal, safe, max pages, ascii, broker info).
 pub type PagePrinter = fn(
     &mut dyn Write,
     &Path,
@@ -60,6 +90,8 @@ pub type PagePrinter = fn(
     Option<&JournalDescription>,
     bool,
     Option<u32>,
+    bool,
+    &BrokerInfo,
 ) -> io::Result<()>;
 
 /// What `DescribeJournal` returns: the surviving records of a journal.
@@ -99,6 +131,109 @@ impl Journals {
     }
 }
 
+/// `DescribeJournal.loadBrokerInfo`: pre-scan the bindings journal read-only
+/// to find the current ID generator value and address/queue names.
+pub fn load_broker_info(bindings_dir: &Path) -> io::Result<BrokerInfo> {
+    let cfg = Journals::Bindings.config(bindings_dir);
+    let mut records: Vec<(i64, u8, Vec<u8>)> = Vec::new();
+    let mut deleted: HashSet<i64> = HashSet::new();
+    let mut tx_records: HashMap<i64, Vec<(i64, u8, Vec<u8>)>> = HashMap::new();
+    let mut tx_deletes: HashMap<i64, Vec<i64>> = HashMap::new();
+
+    for (file_id, _name, bytes) in order_files(bindings_dir, &cfg.file_extension)? {
+        let header = FileHeader::decode(&bytes, cfg.user_version).map_err(io::Error::other)?;
+        let rid = format::record_id_of(file_id);
+        let Some(scan) = format::scan(&bytes, rid, header.journal_version, false) else {
+            continue;
+        };
+        for r in scan.records {
+            match r.record {
+                Record::Add {
+                    id,
+                    user_type,
+                    data,
+                }
+                | Record::Update {
+                    id,
+                    user_type,
+                    data,
+                }
+                | Record::Event {
+                    id,
+                    user_type,
+                    data,
+                } => records.push((id, user_type, data)),
+                Record::Delete { id } => {
+                    deleted.insert(id);
+                }
+                Record::AddTx {
+                    tx,
+                    id,
+                    user_type,
+                    data,
+                }
+                | Record::UpdateTx {
+                    tx,
+                    id,
+                    user_type,
+                    data,
+                } => tx_records
+                    .entry(tx)
+                    .or_default()
+                    .push((id, user_type, data)),
+                Record::DeleteTx { tx, id, .. } => {
+                    tx_deletes.entry(tx).or_default().push(id);
+                }
+                Record::Commit { tx, .. } => {
+                    if let Some(recs) = tx_records.remove(&tx) {
+                        records.extend(recs);
+                    }
+                    if let Some(dels) = tx_deletes.remove(&tx) {
+                        deleted.extend(dels);
+                    }
+                }
+                Record::Rollback { tx } => {
+                    tx_records.remove(&tx);
+                    tx_deletes.remove(&tx);
+                }
+                Record::Prepare { .. } => {}
+            }
+        }
+    }
+
+    let mut max_id = 0i64;
+    let mut addresses = HashMap::new();
+    let mut queues = HashMap::new();
+    for (id, user_type, data) in records {
+        if deleted.contains(&id) {
+            continue;
+        }
+        match user_type {
+            ids::ID_COUNTER_RECORD => {
+                if let Ok(c) = IdCounterEncoding::decode(&data) {
+                    max_id = c.id;
+                }
+            }
+            ids::ADDRESS_BINDING_RECORD => {
+                if let Ok(a) = PersistentAddressBindingEncoding::decode(&data) {
+                    addresses.insert(id, java::simple_string(&a.name));
+                }
+            }
+            ids::QUEUE_BINDING_RECORD => {
+                if let Ok(q) = PersistentQueueBindingEncoding::decode(&data) {
+                    queues.insert(id, resolved_queue_name(&q));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(BrokerInfo {
+        max_id,
+        addresses,
+        queues,
+    })
+}
+
 /// `PrintData.printData`: the bindings journal, the message journal and the
 /// paging directory.
 pub fn print_data(
@@ -121,13 +256,15 @@ pub fn print_data(
         }
     }
 
+    let info = load_broker_info(bindings)?;
+
     print_banner(out, BINDINGS_BANNER)?;
     let bindings_describe = if opts.skip_bindings {
         writeln!(out, ".... skipping")?;
         writeln!(out)?;
         None
     } else {
-        Some(describe_journal(
+        Some(describe_journal_with_options(
             out,
             Journals::Bindings,
             bindings,
@@ -135,6 +272,8 @@ pub fn print_data(
             true,
             true,
             opts.reclaimed,
+            opts.ascii,
+            Some(&info),
         )?)
     };
 
@@ -143,7 +282,7 @@ pub fn print_data(
         writeln!(out, ".... skipping")?;
         writeln!(out)?;
     }
-    let messages = describe_journal(
+    let messages = describe_journal_with_options(
         out,
         Journals::Messages,
         journal,
@@ -151,6 +290,8 @@ pub fn print_data(
         !opts.skip_journal,
         !opts.skip_journal,
         opts.reclaimed,
+        opts.ascii,
+        Some(&info),
     )?;
 
     print_banner(out, "P A G I N G")?;
@@ -166,6 +307,8 @@ pub fn print_data(
                 bindings_describe.as_ref(),
                 opts.safe,
                 opts.max_pages,
+                opts.ascii,
+                &info,
             )?,
             None => print_pages(out, paging, &messages, bindings_describe.as_ref())?,
         }
@@ -229,10 +372,42 @@ pub fn describe_journal(
     print_surviving: bool,
     reclaimed: bool,
 ) -> io::Result<JournalDescription> {
+    describe_journal_with_options(
+        out,
+        which,
+        dir,
+        safe,
+        print_records,
+        print_surviving,
+        reclaimed,
+        false,
+        None,
+    )
+}
+
+/// `describeJournal` with `legacy_output` (`--ascii`) and optional `BrokerInfo`.
+#[allow(clippy::too_many_arguments)]
+pub fn describe_journal_with_options(
+    out: &mut dyn Write,
+    which: Journals,
+    dir: &Path,
+    safe: bool,
+    print_records: bool,
+    print_surviving: bool,
+    reclaimed: bool,
+    legacy_output: bool,
+    broker_info: Option<&BrokerInfo>,
+) -> io::Result<JournalDescription> {
+    let fallback = BrokerInfo::fallback();
+    let broker_info = broker_info.unwrap_or(&fallback);
     let cfg = which.config(dir);
     let mut sink = io::sink();
     let records_out: &mut dyn Write = if print_records { out } else { &mut sink };
     writeln!(records_out, "Journal path: {}", dir.display())?;
+
+    let id_column_size = broker_info.id_column_size();
+    let journal_table = (!legacy_output)
+        .then(|| TableOut::new("|", 2, vec![10, id_column_size, 30, id_column_size, 8, 120]));
 
     let mut counters = Counters::default();
     for (file_id, name, bytes) in order_files(dir, &cfg.file_extension)? {
@@ -242,9 +417,21 @@ pub fn describe_journal(
             format::record_id_of(file_id),
             bytes.len()
         )?;
+        if let Some(table) = &journal_table {
+            table.write_top_separator(records_out)?;
+            table.write_row(
+                records_out,
+                &["Operation", "ID", "Record Type", "TX", "Compact", "Decoded"],
+                None,
+            )?;
+            table.write_separator(records_out)?;
+        }
         let header = FileHeader::decode(&bytes, cfg.user_version).map_err(io::Error::other)?;
         let rid = format::record_id_of(file_id);
         let Some(scan) = format::scan(&bytes, rid, header.journal_version, reclaimed) else {
+            if let Some(table) = &journal_table {
+                table.write_bottom_separator(records_out)?;
+            }
             continue;
         };
         for r in scan.records {
@@ -264,7 +451,26 @@ pub fn describe_journal(
                     data,
                 } => {
                     let i = info(id, user_type, data, false);
-                    writeln!(records_out, "operation@Event;{}", describe_record(&i, safe))?;
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "Event",
+                                &i.id.to_string(),
+                                &describe_record_type(i.user_record_type),
+                                "",
+                                &i.compact_count.to_string(),
+                                &decorate_record(&i, broker_info, safe),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@Event;{}",
+                            describe_record_with_info(&i, broker_info, safe)
+                        )?;
+                    }
                 }
                 Record::UpdateTx {
                     tx,
@@ -273,11 +479,26 @@ pub fn describe_journal(
                     data,
                 } => {
                     let i = info(id, user_type, data, true);
-                    writeln!(
-                        records_out,
-                        "operation@UpdateTX;txID={tx},{}",
-                        describe_record(&i, safe)
-                    )?;
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "UpdateTX",
+                                &i.id.to_string(),
+                                &describe_record_type(i.user_record_type),
+                                &tx.to_string(),
+                                &i.compact_count.to_string(),
+                                &decorate_record(&i, broker_info, safe),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@UpdateTX;txID={tx},{}",
+                            describe_record_with_info(&i, broker_info, safe)
+                        )?;
+                    }
                     counters.check_record_counter(records_out, &i)?;
                 }
                 Record::Update {
@@ -286,39 +507,121 @@ pub fn describe_journal(
                     data,
                 } => {
                     let i = info(id, user_type, data, true);
-                    writeln!(
-                        records_out,
-                        "operation@Update;{}",
-                        describe_record(&i, safe)
-                    )?;
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "Update",
+                                &i.id.to_string(),
+                                &describe_record_type(i.user_record_type),
+                                "",
+                                &i.compact_count.to_string(),
+                                &decorate_record(&i, broker_info, safe),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@Update;{}",
+                            describe_record_with_info(&i, broker_info, safe)
+                        )?;
+                    }
                     counters.check_record_counter(records_out, &i)?;
                 }
-                Record::Rollback { tx } => writeln!(records_out, "operation@Rollback;txID={tx}")?,
+                Record::Rollback { tx } => {
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &["Rollback", "", "", &tx.to_string(), "", ""],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(records_out, "operation@Rollback;txID={tx}")?;
+                    }
+                }
                 Record::Prepare {
                     tx,
                     num_records,
                     data,
-                } => writeln!(
-                    records_out,
-                    "operation@Prepare,txID={tx},numberOfRecords={num_records},extraData={}, xid={}",
-                    java::base64_url(&data),
-                    to_xid(&data)
-                )?,
+                } => {
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "Prepare",
+                                "",
+                                "",
+                                &tx.to_string(),
+                                "",
+                                &format!("records={num_records}, xid={}", to_xid(&data)),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@Prepare,txID={tx},numberOfRecords={num_records},extraData={}, xid={}",
+                            java::base64_url(&data),
+                            to_xid(&data)
+                        )?;
+                    }
+                }
                 Record::DeleteTx { tx, id, data } => {
                     let i = info(id, 0, data, true);
-                    writeln!(
-                        records_out,
-                        "operation@DeleteRecordTX;txID={tx},{}",
-                        describe_record(&i, safe)
-                    )?;
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "DeleteTX",
+                                &i.id.to_string(),
+                                &describe_record_type(i.user_record_type),
+                                &tx.to_string(),
+                                &i.compact_count.to_string(),
+                                &decorate_record(&i, broker_info, safe),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@DeleteRecordTX;txID={tx},{}",
+                            describe_record_with_info(&i, broker_info, safe)
+                        )?;
+                    }
                 }
                 Record::Delete { id } => {
-                    writeln!(records_out, "operation@DeleteRecord;recordID={id}")?
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &["Delete", &id.to_string(), "", "", "", ""],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(records_out, "operation@DeleteRecord;recordID={id}")?;
+                    }
                 }
-                Record::Commit { tx, num_records } => writeln!(
-                    records_out,
-                    "operation@Commit;txID={tx},numberOfRecords={num_records}"
-                )?,
+                Record::Commit { tx, num_records } => {
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "Commit",
+                                "",
+                                "",
+                                &tx.to_string(),
+                                "",
+                                &format!("records={num_records}"),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@Commit;txID={tx},numberOfRecords={num_records}"
+                        )?;
+                    }
+                }
                 Record::AddTx {
                     tx,
                     id,
@@ -326,11 +629,26 @@ pub fn describe_journal(
                     data,
                 } => {
                     let i = info(id, user_type, data, false);
-                    writeln!(
-                        records_out,
-                        "operation@AddRecordTX;txID={tx},{}",
-                        describe_record(&i, safe)
-                    )?;
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "AddTX",
+                                &i.id.to_string(),
+                                &describe_record_type(i.user_record_type),
+                                &tx.to_string(),
+                                &i.compact_count.to_string(),
+                                &decorate_record(&i, broker_info, safe),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@AddRecordTX;txID={tx},{}",
+                            describe_record_with_info(&i, broker_info, safe)
+                        )?;
+                    }
                 }
                 Record::Add {
                     id,
@@ -338,23 +656,41 @@ pub fn describe_journal(
                     data,
                 } => {
                     let i = info(id, user_type, data, false);
-                    writeln!(
-                        records_out,
-                        "operation@AddRecord;{}",
-                        describe_record(&i, safe)
-                    )?;
+                    if let Some(table) = &journal_table {
+                        table.write_row(
+                            records_out,
+                            &[
+                                "Add",
+                                &i.id.to_string(),
+                                &describe_record_type(i.user_record_type),
+                                "",
+                                &i.compact_count.to_string(),
+                                &decorate_record(&i, broker_info, safe),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            records_out,
+                            "operation@AddRecord;{}",
+                            describe_record_with_info(&i, broker_info, safe)
+                        )?;
+                    }
                 }
             }
+        }
+        if let Some(table) = &journal_table {
+            table.write_bottom_separator(records_out)?;
         }
     }
     writeln!(records_out)?;
     if !counters.is_empty() {
         writeln!(records_out, "#Counters during initial load:")?;
-        counters.print(records_out)?;
+        counters.print(records_out, legacy_output)?;
     }
 
     let surviving_out: &mut dyn Write = if print_surviving { out } else { &mut sink };
-    print_surviving_records(surviving_out, which, dir, safe)
+    print_surviving_records(surviving_out, which, dir, safe, legacy_output, broker_info)
 }
 
 /// `orderFiles`: the files with the journal's extension that hold at least
@@ -387,10 +723,14 @@ fn print_surviving_records(
     which: Journals,
     dir: &Path,
     safe: bool,
+    legacy_output: bool,
+    broker_info: &BrokerInfo,
 ) -> io::Result<JournalDescription> {
     writeln!(out, "### Surviving Records Summary ###")?;
 
-    let loaded = load(which, dir, safe)?;
+    let id_column_size = broker_info.id_column_size();
+    let surviving_column_sizes = vec![10, id_column_size, 30, 7, 120];
+    let loaded = load(which, dir, safe, Some(broker_info))?;
     let mut counters = Counters::default();
     let mut message_count = 0u64;
     let mut large_message_count = 0u64;
@@ -399,6 +739,18 @@ fn print_surviving_records(
     let mut prepared_large_message_count = 0u64;
     let mut prepared_ref_counts = RefCounts::default();
     let mut bindings: Option<Vec<(i64, PersistentQueueBindingEncoding)>> = None;
+
+    let surviving_table =
+        (!legacy_output).then(|| TableOut::new("|", 2, surviving_column_sizes.clone()));
+    if let Some(table) = &surviving_table {
+        table.write_top_separator(out)?;
+        table.write_row(
+            out,
+            &["Operation", "ID", "Record Type", "Compact", "Decoded"],
+            None,
+        )?;
+        table.write_separator(out)?;
+    }
 
     for info in &loaded.records {
         let mut counter_queue = None;
@@ -434,7 +786,25 @@ fn print_surviving_records(
             }
             _ => {}
         }
-        writeln!(out, "{}", describe_record(info, safe))?;
+        if let Some(table) = &surviving_table {
+            table.write_row(
+                out,
+                &[
+                    if info.is_update { "Update" } else { "Add" },
+                    &info.id.to_string(),
+                    &describe_record_type(info.user_record_type),
+                    &info.compact_count.to_string(),
+                    &decorate_record(info, broker_info, safe),
+                ],
+                None,
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{}",
+                describe_record_with_info(info, broker_info, safe)
+            )?;
+        }
         if let Some(q) = counter_queue {
             writeln!(
                 out,
@@ -445,17 +815,50 @@ fn print_surviving_records(
         }
     }
 
+    if let Some(table) = &surviving_table {
+        table.write_bottom_separator(out)?;
+    }
+
     if !counters.is_empty() {
         writeln!(out, "### Page Counters")?;
-        counters.print(out)?;
+        counters.print(out, legacy_output)?;
     }
 
     writeln!(out)?;
     writeln!(out, "### Prepared TX ###")?;
     for tx in &loaded.prepared {
         writeln!(out, "{}", tx.id)?;
+        let prepared_table =
+            (!legacy_output).then(|| TableOut::new("|", 2, surviving_column_sizes.clone()));
+        if let Some(table) = &prepared_table {
+            table.write_top_separator(out)?;
+            table.write_row(
+                out,
+                &["Operation", "ID", "Record Type", "Compact", "Decoded"],
+                None,
+            )?;
+            table.write_separator(out)?;
+        }
         for info in &tx.records {
-            writeln!(out, "- {}", describe_record(info, safe))?;
+            if let Some(table) = &prepared_table {
+                table.write_row(
+                    out,
+                    &[
+                        if info.is_update { "Update" } else { "Add" },
+                        &info.id.to_string(),
+                        &describe_record_type(info.user_record_type),
+                        &info.compact_count.to_string(),
+                        &decorate_record(info, broker_info, safe),
+                    ],
+                    None,
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "- {}",
+                    describe_record_with_info(info, broker_info, safe)
+                )?;
+            }
             match info.user_record_type {
                 ids::ADD_MESSAGE | ids::ADD_MESSAGE_PROTOCOL => prepared_message_count += 1,
                 ids::ADD_LARGE_MESSAGE => prepared_large_message_count += 1,
@@ -468,7 +871,28 @@ fn print_surviving_records(
             }
         }
         for info in &tx.records_to_delete {
-            writeln!(out, "- {} <marked to delete>", describe_record(info, safe))?;
+            if let Some(table) = &prepared_table {
+                table.write_row(
+                    out,
+                    &[
+                        if info.is_update { "Update" } else { "Add" },
+                        &info.id.to_string(),
+                        &describe_record_type(info.user_record_type),
+                        &info.compact_count.to_string(),
+                        &format!("{} <DELETE>", decorate_record(info, broker_info, safe)),
+                    ],
+                    None,
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "- {} <marked to delete>",
+                    describe_record_with_info(info, broker_info, safe)
+                )?;
+            }
+        }
+        if let Some(table) = &prepared_table {
+            table.write_bottom_separator(out)?;
         }
     }
 
@@ -481,18 +905,57 @@ fn print_surviving_records(
     }
     writeln!(out, "{}", loaded.failed)?;
 
-    writeln!(out, "### Message Counts ###")?;
-    writeln!(out, "message count={message_count}")?;
-    writeln!(out, "large message count={large_message_count}")?;
-    writeln!(out, "message reference count")?;
-    ref_counts.print(out)?;
-    writeln!(out, "prepared message count={prepared_message_count}")?;
-    writeln!(
-        out,
-        "prepared large message count={prepared_large_message_count}"
-    )?;
-    writeln!(out, "prepared message reference count")?;
-    prepared_ref_counts.print(out)?;
+    if legacy_output {
+        writeln!(out, "### Message Counts ###")?;
+        writeln!(out, "message count={message_count}")?;
+        writeln!(out, "large message count={large_message_count}")?;
+        writeln!(out, "message reference count")?;
+        ref_counts.print(out)?;
+        writeln!(out, "prepared message count={prepared_message_count}")?;
+        writeln!(
+            out,
+            "prepared large message count={prepared_large_message_count}"
+        )?;
+        writeln!(out, "prepared message reference count")?;
+        prepared_ref_counts.print(out)?;
+    } else {
+        writeln!(out, "### Message Counts ###")?;
+        let count_table = TableOut::new("|", 2, vec![25, 12]);
+        count_table.write_top_separator(out)?;
+        count_table.write_row(out, &["Metric", "Count"], None)?;
+        count_table.write_separator(out)?;
+        count_table.write_row(out, &["Messages", &message_count.to_string()], None)?;
+        count_table.write_row(
+            out,
+            &["Large Messages", &large_message_count.to_string()],
+            None,
+        )?;
+        count_table.write_row(
+            out,
+            &["Prepared Messages", &prepared_message_count.to_string()],
+            None,
+        )?;
+        count_table.write_row(
+            out,
+            &[
+                "Prepared Large Messages",
+                &prepared_large_message_count.to_string(),
+            ],
+            None,
+        )?;
+        count_table.write_bottom_separator(out)?;
+
+        if !ref_counts.is_empty() {
+            writeln!(out)?;
+            writeln!(out, "### Message References ###")?;
+            ref_counts.print_table(out)?;
+        }
+        if !prepared_ref_counts.is_empty() {
+            writeln!(out)?;
+            writeln!(out, "### Prepared Message References ###")?;
+            prepared_ref_counts.print_table(out)?;
+        }
+    }
 
     Ok(JournalDescription {
         records: loaded.records,
@@ -510,15 +973,21 @@ struct Loaded {
 
 /// `journal.start(); journal.load(records, preparedTransactions,
 /// failureCallback, false)`.
-fn load(which: Journals, dir: &Path, safe: bool) -> io::Result<Loaded> {
-    struct Collect {
+fn load(
+    which: Journals,
+    dir: &Path,
+    safe: bool,
+    broker_info: Option<&BrokerInfo>,
+) -> io::Result<Loaded> {
+    struct Collect<'a> {
         safe: bool,
+        broker_info: Option<&'a BrokerInfo>,
         records: Vec<RecordInfo>,
         deleted: HashSet<i64>,
         prepared: Vec<PreparedTransactionInfo>,
         failed: String,
     }
-    impl LoaderCallback for Collect {
+    impl LoaderCallback for Collect<'_> {
         fn add_record(&mut self, info: RecordInfo) {
             self.records.push(info);
         }
@@ -537,21 +1006,28 @@ fn load(which: Journals, dir: &Path, safe: bool) -> io::Result<Loaded> {
             records: Vec<RecordInfo>,
             to_delete: Vec<RecordInfo>,
         ) {
+            let empty = BrokerInfo::default();
+            let bi = self.broker_info.unwrap_or(&empty);
             let _ = writeln!(self.failed, "Transaction {tx} failed with these records:");
             for info in &records {
-                let _ = writeln!(self.failed, "- {}", describe_record(info, self.safe));
+                let _ = writeln!(
+                    self.failed,
+                    "- {}",
+                    describe_record_with_info(info, bi, self.safe)
+                );
             }
             for info in &to_delete {
                 let _ = writeln!(
                     self.failed,
                     "- {} <marked to delete>",
-                    describe_record(info, self.safe)
+                    describe_record_with_info(info, bi, self.safe)
                 );
             }
         }
     }
     let mut c = Collect {
         safe,
+        broker_info,
         records: Vec::new(),
         deleted: HashSet::new(),
         prepared: Vec::new(),
@@ -607,9 +1083,20 @@ impl Counters {
     }
 
     /// `printCounters`.
-    fn print(&self, out: &mut dyn Write) -> io::Result<()> {
-        for q in java::long_map_order(&self.order) {
-            writeln!(out, "Queue {q} value={}", self.value(q))?;
+    fn print(&self, out: &mut dyn Write, legacy_output: bool) -> io::Result<()> {
+        if legacy_output {
+            for q in java::long_map_order(&self.order) {
+                writeln!(out, "Queue {q} value={}", self.value(q))?;
+            }
+        } else {
+            let table = TableOut::new("|", 2, vec![12, 15]);
+            table.write_top_separator(out)?;
+            table.write_row(out, &["Queue", "Value"], None)?;
+            table.write_separator(out)?;
+            for q in java::long_map_order(&self.order) {
+                table.write_row(out, &[&q.to_string(), &self.value(q).to_string()], None)?;
+            }
+            table.write_bottom_separator(out)?;
         }
         Ok(())
     }
@@ -682,29 +1169,152 @@ impl RefCounts {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
     fn print(&self, out: &mut dyn Write) -> io::Result<()> {
         for q in java::long_map_order(&self.order) {
             writeln!(out, "queue id {q},count={}", self.counts[&q])?;
         }
         Ok(())
     }
+
+    fn print_table(&self, out: &mut dyn Write) -> io::Result<()> {
+        let table = TableOut::new("|", 2, vec![12, 12]);
+        table.write_top_separator(out)?;
+        table.write_row(out, &["Queue", "Count"], None)?;
+        table.write_separator(out)?;
+        for q in java::long_map_order(&self.order) {
+            table.write_row(out, &[&q.to_string(), &self.counts[&q].to_string()], None)?;
+        }
+        table.write_bottom_separator(out)
+    }
+}
+
+/// `DescribeJournal.describeRecordType`.
+pub fn describe_record_type(record_type: u8) -> String {
+    if record_type == 0 {
+        String::new()
+    } else {
+        format!(
+            "{} ({})",
+            record_type as i8,
+            ids::record_type_name(record_type)
+        )
+    }
+}
+
+/// `DescribeJournal.decorateQueueName`.
+pub fn decorate_queue_name(id: i64, broker_info: &BrokerInfo) -> String {
+    broker_info
+        .queues
+        .get(&id)
+        .map(|q| format!("({q})"))
+        .unwrap_or_default()
+}
+
+/// `DescribeJournal.decorateRouteToProperties`.
+pub fn decorate_route_to_properties(p: &TypedProperties) -> String {
+    let entries = p.entries();
+    let mut keys: Vec<&SimpleString> = Vec::new();
+    let mut values: HashMap<&SimpleString, &PropertyValue> = HashMap::new();
+    for (k, v) in entries {
+        if values.insert(k, v).is_none() {
+            keys.push(k);
+        }
+    }
+    let hashes: Vec<i32> = keys.iter().map(|k| java::simple_string_hash(k)).collect();
+    let order = java::hash_map_order(&hashes, Some((entries.len(), 1.0)));
+    let mut sb = String::new();
+    for i in order {
+        let key = java::simple_string(keys[i]);
+        if !key.starts_with("_AMQ_ROUTE_TO") {
+            continue;
+        }
+        if let PropertyValue::Bytes(bytes) = values[keys[i]] {
+            let _ = write!(sb, "\n->{key} = [");
+            let mut first = true;
+            for chunk in bytes.chunks(8) {
+                match <[u8; 8]>::try_from(chunk) {
+                    Ok(c) => {
+                        if !first {
+                            sb.push_str(", ");
+                        }
+                        let _ = write!(sb, "{}", i64::from_be_bytes(c));
+                        first = false;
+                    }
+                    Err(_) => {
+                        sb.push_str("error-converting-longs=null");
+                        break;
+                    }
+                }
+            }
+            sb.push(']');
+        }
+    }
+    sb
+}
+
+/// `DescribeJournal.decorateRecord`.
+pub fn decorate_record(info: &RecordInfo, broker_info: &BrokerInfo, safe: bool) -> String {
+    let mut s = describe_body(
+        info.user_record_type,
+        info.id,
+        info.is_update,
+        &info.data,
+        safe,
+    );
+    if !safe {
+        match info.user_record_type {
+            ids::ADD_REF | ids::ACKNOWLEDGE_REF => {
+                if let Ok(r) = RefEncoding::decode(&info.data) {
+                    s.push_str(&decorate_queue_name(r.queue_id, broker_info));
+                }
+            }
+            ids::ADD_LARGE_MESSAGE => {
+                if let Ok(r) = LargeMessageRecord::decode(&info.data) {
+                    s.push_str(&decorate_route_to_properties(&r.message.properties));
+                }
+            }
+            ids::ADD_MESSAGE_PROTOCOL => {
+                if let Ok(m) = PersistedMessage::decode(&info.data) {
+                    match &m {
+                        PersistedMessage::Core(c) => {
+                            s.push_str(&decorate_route_to_properties(&c.to_message().properties));
+                        }
+                        PersistedMessage::Amqp(a) => {
+                            if let Some(extra) = &a.extra_properties {
+                                s.push_str(&decorate_route_to_properties(extra));
+                            }
+                        }
+                        PersistedMessage::AmqpLarge(a) => {
+                            if let Some(extra) = &a.extra_properties {
+                                s.push_str(&decorate_route_to_properties(extra));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    s
 }
 
 /// `DescribeJournal.describeRecord`.
 pub fn describe_record(info: &RecordInfo, safe: bool) -> String {
+    describe_record_with_info(info, &BrokerInfo::default(), safe)
+}
+
+fn describe_record_with_info(info: &RecordInfo, broker_info: &BrokerInfo, safe: bool) -> String {
     format!(
         "recordID={};userRecordType={};isUpdate={};compactCount={};{}",
         info.id,
         info.user_record_type as i8,
         info.is_update,
         info.compact_count,
-        describe_body(
-            info.user_record_type,
-            info.id,
-            info.is_update,
-            &info.data,
-            safe
-        )
+        decorate_record(info, broker_info, safe)
     )
 }
 
@@ -998,6 +1608,15 @@ fn describe_object(
                 a.queue_id, a.id
             ))
         }
+        ids::MQTT_PACKET_ID_CORRELATION => {
+            let m = MqttPacketIdCorrelation::decode(data)?;
+            let client_id = java::utf16(m.client_id.code_units().iter().copied());
+            let queue_name = java::simple_string(&m.queue_name);
+            plain(format!(
+                "MapRecord{{collectionID={client_id}, id={}, key=PacketIdCorrelation[coreMessageId={}, queueName={queue_name}], value={}}}",
+                m.id, m.core_message_id, m.packet_id
+            ))
+        }
         // newObjectEncoding has no case for these (and unknown types).
         _ => Ok(None),
     }
@@ -1095,6 +1714,20 @@ fn java_is_whitespace(c: u16) -> bool {
         0xa0 | 0x2007 | 0x202f => false,
         _ => char::from_u32(c as u32).is_some_and(|ch| ch.is_whitespace() && !matches!(c, 0x85)),
     }
+}
+
+/// Queue name after `QueueConfiguration.setName`/`setAddress` FQQN parsing.
+fn resolved_queue_name(b: &PersistentQueueBindingEncoding) -> String {
+    let raw_name = java::simple_string(&b.name);
+    let raw_address = java::simple_string(&b.address);
+    let mut name = match raw_name.split_once("::") {
+        Some((_, q)) => q.to_owned(),
+        None => raw_name,
+    };
+    if let Some((_, q)) = raw_address.split_once("::") {
+        name = q.to_owned();
+    }
+    name
 }
 
 /// `QueueConfiguration.toString()` after `PersistentQueueBindingEncoding
@@ -1605,6 +2238,28 @@ mod tests {
                 false
             ),
             "PageUpdateTXEncoding [pageTX=1, records=2]"
+        );
+    }
+
+    #[test]
+    fn mqtt_packet_id_correlation_description() {
+        let rec = MqttPacketIdCorrelation {
+            id: 6,
+            version: 0,
+            client_id: "mqtt-client".into(),
+            core_message_id: 114,
+            queue_name: "mqtt-client.topic".into(),
+            packet_id: 12,
+        };
+        assert_eq!(
+            describe_body(
+                ids::MQTT_PACKET_ID_CORRELATION,
+                126,
+                false,
+                &rec.encode(),
+                false
+            ),
+            "MapRecord{collectionID=mqtt-client, id=6, key=PacketIdCorrelation[coreMessageId=114, queueName=mqtt-client.topic], value=12}"
         );
     }
 }

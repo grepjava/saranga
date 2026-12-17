@@ -1628,9 +1628,9 @@ async fn a_null_text_body_is_delivered_empty_and_frees_its_slot() {
 }
 
 /// A Core message whose MQTT user properties are malformed (an ordered
-/// user property with no numeric index) cannot be published: it is
-/// discarded, its Receive Maximum slot freed, so the next message on the
-/// connection is not stranded behind it.
+/// user property with no numeric index) is still delivered best-effort with
+/// the malformed property skipped; acknowledging it frees its Receive Maximum
+/// slot so the next message arrives as well.
 #[tokio::test]
 async fn a_message_with_malformed_user_properties_frees_its_slot() {
     let (broker, address, _task) = start(None).await;
@@ -1663,15 +1663,28 @@ async fn a_message_with_malformed_user_properties_frees_its_slot() {
     )
     .await;
     use saranga_protocol_mqtt::codec::{Decoder, Packet, Version};
+    let mut first = s.packet().await.expect("the first PUBLISH");
+    let Packet::Publish(msg1) = Decoder::for_version(Version::V5)
+        .decode(&mut first)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("a PUBLISH");
+    };
+    assert_eq!(&msg1.payload[..], b"first");
+    assert!(msg1.properties.user_properties().is_empty());
+    s.send(&packet(0x40, &(msg1.packet_id as u16).to_be_bytes()))
+        .await;
+
     let mut next = s.packet().await.expect("the second PUBLISH");
-    let Packet::Publish(msg) = Decoder::for_version(Version::V5)
+    let Packet::Publish(msg2) = Decoder::for_version(Version::V5)
         .decode(&mut next)
         .unwrap()
         .unwrap()
     else {
         panic!("a PUBLISH");
     };
-    assert_eq!(&msg.payload[..], b"second");
+    assert_eq!(&msg2.payload[..], b"second");
     broker.stop().unwrap();
 }
 
@@ -1978,23 +1991,22 @@ async fn a_reattached_session_is_not_expired() {
     broker.stop().unwrap();
 }
 
-/// ISSUE 68: the core subscription queue name is `<client>.<address>`, so two
-/// distinct (client, topic) pairs can collide (client `a.b` + topic `c` and
-/// client `a` + topic `b/c` both name the queue `a.b.c`). Artemis reuses the
-/// existing queue without checking its address and serves one client the
-/// other's messages; Saranga refuses the colliding subscription (SUBACK 0x80)
-/// so it cannot be mis-delivered, while a non-colliding subscription is granted.
+/// If a subscription's core queue name is already bound to a different
+/// address (for instance, a pre-existing queue of that name on another
+/// address), the subscription is refused (SUBACK 0x80) rather than silently
+/// reusing the wrong queue, while a non-colliding subscription is granted.
 #[tokio::test]
 async fn a_colliding_subscription_queue_name_is_refused() {
     let (broker, address, _task) = start(None).await;
 
-    // Client `a.b` subscribes to `c` -> durable-enough queue `a.b.c` on
-    // address `c`; it stays connected so the queue exists.
-    let (mut ab, _) = Client::open(address, "a.b", false).await;
-    ab.subscribe("c", 0).await;
+    // Pre-create queue `a.b.c` bound to address `other`.
+    let mut spec = saranga_server::postoffice::QueueSpec::new("a.b.c", "other");
+    spec.routing_type = Some(saranga_server::RoutingType::Multicast);
+    spec.auto_create_address = Some(true);
+    broker.post_office().create_queue(spec, false).unwrap();
 
-    // Client `a` subscribes to `b/c` -> the same queue name `a.b.c`, but its
-    // address is `b.c`, not `c`: the subscription is refused.
+    // Client `a` subscribes to `b/c` -> queue name `a.b.c`, bound to `other`
+    // rather than `b.c`: the subscription is refused.
     let (mut a, _) = Client::open(address, "a", false).await;
     assert_eq!(
         a.subscribe_raw("b/c", 0).await,
@@ -2422,7 +2434,7 @@ async fn stale_correlations_of_a_shared_subscription_do_not_use_up_packet_ids() 
             "member-a",
             CorrelationKey {
                 message_id: 1_000_000 + i64::from(id),
-                address: "handoff".into(),
+                queue_name: "g.handoff".into(),
             },
             id,
         );
@@ -2492,7 +2504,7 @@ fn hold_ids(
             client,
             saranga_protocol_mqtt::state::CorrelationKey {
                 message_id: 1_000_000 + i64::from(id),
-                address: "stall".into(),
+                queue_name: format!("{client}.stall").into(),
             },
             id,
         );
@@ -2557,12 +2569,619 @@ async fn a_delivery_that_found_no_packet_id_is_tried_again_later() {
         "retry-a",
         &saranga_protocol_mqtt::state::CorrelationKey {
             message_id: 1_000_000 + 7,
-            address: "stall".into(),
+            queue_name: "retry-a.stall".into(),
         },
         7,
     ));
     let (_, id, payload) = parse_publish(&a.packet().await.expect("m1, tried again"));
     assert_eq!((id, payload.as_slice()), (7, &b"m1"[..]));
+    broker.stop().unwrap();
+    task.abort();
+}
+
+/// Starts a broker with custom acceptor parameters.
+async fn start_with_acceptor(
+    instance: Option<&Path>,
+    params: &[(&str, &str)],
+) -> (
+    Arc<Broker>,
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut config = match instance {
+        Some(dir) => {
+            let file = cfg::BrokerConfig::parse(
+                r#"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+                     <persistence-enabled>true</persistence-enabled>
+                     <journal-pool-files>2</journal-pool-files>
+                     <journal-file-size>65536</journal-file-size>
+                   </core></configuration>"#,
+            )
+            .unwrap();
+            BrokerConfig::from_file_config(&file, Arc::new(SelectorFilters), dir).unwrap()
+        }
+        None => BrokerConfig::new(Arc::new(SelectorFilters)),
+    };
+    config.protocols = vec![Arc::new(MqttProtocol::default())];
+    let broker = Broker::start(config).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut acceptor = Acceptor::default();
+    for (k, v) in params {
+        acceptor.params.insert((*k).to_owned(), (*v).to_owned());
+    }
+    let task = tokio::spawn({
+        let broker = broker.clone();
+        async move {
+            let _ = broker.serve_acceptor(listener, acceptor).await;
+        }
+    });
+    (broker, address, task)
+}
+
+#[tokio::test]
+async fn max_packet_size_hardening() {
+    use saranga_protocol_mqtt::codec::{Decoder, Packet, Version, prop};
+
+    let (broker, address, task) = start_with_acceptor(None, &[("mqttMaxPacketSize", "256")]).await;
+
+    // 1. MQTT 5 CONNACK advertises mqttMaxPacketSize = 256.
+    let (mut c5, mut connack) = Client::open_with(address, &connect5("c5-ok", true, 0, None)).await;
+    let Packet::ConnAck {
+        reason, properties, ..
+    } = Decoder::for_version(Version::V5)
+        .decode(&mut connack)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected CONNACK");
+    };
+    assert_eq!(reason, 0);
+    assert_eq!(properties.int(prop::MAXIMUM_PACKET_SIZE), Some(256));
+
+    // 2. Oversized MQTT 5 PUBLISH declaring 100 MiB remaining length with only
+    //    a few bytes sent is rejected immediately with DISCONNECT(0x95) without
+    //    waiting for the full payload.
+    let mut oversized_pub = vec![0x30];
+    saranga_protocol_mqtt::codec::write_var_int(&mut oversized_pub, 100 * 1024 * 1024);
+    oversized_pub.extend_from_slice(&[0, 1, b't', 0]);
+    oversized_pub.extend_from_slice(&[b'x'; 32]);
+    c5.send(&oversized_pub).await;
+    let disc = c5.packet().await.expect("DISCONNECT(0x95)");
+    assert_eq!(disc, vec![0xE0, 2, 0x95, 0]);
+    assert_eq!(c5.packet().await, None);
+
+    // 3. Oversized MQTT 5 CONNECT gets MQTT 5 CONNACK(0x95).
+    let (mut c5_big, connack) =
+        Client::open_with(address, &connect5(&"a".repeat(512), true, 0, None)).await;
+    assert_eq!(connack, vec![0x20, 3, 0, 0x95, 0]);
+    assert_eq!(c5_big.packet().await, None);
+
+    // 4. Oversized MQTT 3.1.1 CONNECT disconnects silently.
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(&connect(&"b".repeat(512), true))
+        .await
+        .unwrap();
+    let mut c3_big = Client(stream);
+    assert_eq!(c3_big.packet().await, None);
+
+    // 5. Oversized MQTT 3.1.1 PUBLISH (declaring 100 MiB) disconnects silently
+    //    before the payload is sent.
+    let (mut c3, _) = Client::open(address, "c3-ok", true).await;
+    let mut oversized_pub3 = vec![0x30];
+    saranga_protocol_mqtt::codec::write_var_int(&mut oversized_pub3, 100 * 1024 * 1024);
+    oversized_pub3.extend_from_slice(&[0, 1, b't']);
+    oversized_pub3.extend_from_slice(&[b'x'; 32]);
+    c3.send(&oversized_pub3).await;
+    assert_eq!(c3.packet().await, None);
+
+    broker.stop().unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn qos2_duplicate_publish_pubrec_reason_code() {
+    let (broker, address, task) =
+        start_with_acceptor(None, &[("rejectUnexpectedDuplicatePacketId", "true")]).await;
+
+    let (mut sub, _) = Client::open_with(address, &connect5("q2sub", true, 0, None)).await;
+    sub.send(&subscribe_option("q2/t", 2)).await;
+    assert_eq!(sub.packet().await.unwrap()[0], 0x90);
+
+    let (mut pub5, _) = Client::open_with(address, &connect5("q2pub5", true, 0, None)).await;
+    // First QoS 2 PUBLISH (packet_id = 1, DUP = 0).
+    let mut body = string("q2/t");
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(0); // v5 properties
+    body.extend_from_slice(b"first");
+    pub5.send(&packet(0x34, &body)).await;
+    assert_eq!(pub5.packet().await.unwrap(), vec![0x50, 2, 0, 1]);
+
+    // Unexpected duplicate (DUP = 0) while packet_id = 1 is still in flight -> PUBREC(0x91).
+    pub5.send(&packet(0x34, &body)).await;
+    assert_eq!(pub5.packet().await.unwrap(), vec![0x50, 4, 0, 1, 0x91, 0]);
+
+    // Expected retransmission (DUP = 1) -> PUBREC(0x00).
+    pub5.send(&packet(0x3C, &body)).await;
+    assert_eq!(pub5.packet().await.unwrap(), vec![0x50, 2, 0, 1]);
+
+    // Complete handshake with PUBREL -> PUBCOMP.
+    pub5.send(&packet(0x62, &1u16.to_be_bytes())).await;
+    assert_eq!(pub5.packet().await.unwrap(), vec![0x70, 2, 0, 1]);
+
+    // MQTT 3.1.1 duplicate with DUP = 0 still gets plain 3.1.1 PUBREC (no v5 reason code).
+    let (mut pub3, _) = Client::open(address, "q2pub3", true).await;
+    let mut body3 = string("q2/t");
+    body3.extend_from_slice(&2u16.to_be_bytes());
+    body3.extend_from_slice(b"v3");
+    pub3.send(&packet(0x34, &body3)).await;
+    assert_eq!(pub3.packet().await.unwrap(), vec![0x50, 2, 0, 2]);
+    pub3.send(&packet(0x34, &body3)).await;
+    assert_eq!(pub3.packet().await.unwrap(), vec![0x50, 2, 0, 2]);
+
+    broker.stop().unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn best_effort_user_properties_edge_cases() {
+    use saranga_buffer::PropertyValue;
+    use saranga_protocol_mqtt::codec::{Decoder, Packet, Version};
+
+    let (broker, address, task) = start(None).await;
+    let (mut s, _) = Client::open_with(address, &connect5("uprops", true, 0, None)).await;
+    s.send(&subscribe_option("up/t", 1)).await;
+    assert_eq!(s.packet().await.unwrap()[0], 0x90);
+    let mut producer = core_producer(&broker, "up-producer").await;
+
+    let mut recv_props = async |mut msg: saranga_message::CoreMessage| -> Vec<(String, String)> {
+        msg.address = Some("up.t".into());
+        send_core(&mut producer, msg).await;
+        let mut raw = s.packet().await.expect("a PUBLISH");
+        let Packet::Publish(p) = Decoder::for_version(Version::V5)
+            .decode(&mut raw)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("a PUBLISH");
+        };
+        s.send(&packet(0x40, &(p.packet_id as u16).to_be_bytes()))
+            .await;
+        p.properties.user_properties().to_vec()
+    };
+
+    // 1. Malformed entries skipped while valid ones survive in order, including empty key & dotted keys.
+    let mut m = saranga_message::CoreMessage::default();
+    m.properties
+        .insert("mqtt.user.property.exists".into(), PropertyValue::Int(4));
+    m.properties.insert(
+        "mqtt.ordered.user.property.noPosition".into(),
+        PropertyValue::String("ignored".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.x.notAnInt".into(),
+        PropertyValue::String("ignored".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.-1.neg".into(),
+        PropertyValue::String("ignored".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.7".into(),
+        PropertyValue::String("ignored".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.8.badVal".into(),
+        PropertyValue::Bytes(vec![1, 2]),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.5.a.b.c".into(),
+        PropertyValue::String("v2".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.1.".into(),
+        PropertyValue::String("empty-key".into()),
+    );
+    assert_eq!(
+        recv_props(m).await,
+        vec![
+            ("".to_owned(), "empty-key".to_owned()),
+            ("a.b.c".to_owned(), "v2".to_owned()),
+        ]
+    );
+
+    // 2. Sparse positions capped from the tail when exceeding encoded count.
+    let mut m = saranga_message::CoreMessage::default();
+    m.properties
+        .insert("mqtt.user.property.exists".into(), PropertyValue::Int(2));
+    m.properties.insert(
+        "mqtt.ordered.user.property.9.k9".into(),
+        PropertyValue::String("v9".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.3.k3".into(),
+        PropertyValue::String("v3".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.7.k7".into(),
+        PropertyValue::String("v7".into()),
+    );
+    assert_eq!(
+        recv_props(m).await,
+        vec![
+            ("k3".to_owned(), "v3".to_owned()),
+            ("k7".to_owned(), "v7".to_owned()),
+        ]
+    );
+
+    // 3. Negative or non-integer count discards all user properties without dropping the message.
+    let mut m = saranga_message::CoreMessage::default();
+    m.properties
+        .insert("mqtt.user.property.exists".into(), PropertyValue::Int(-1));
+    m.properties.insert(
+        "mqtt.ordered.user.property.0.k0".into(),
+        PropertyValue::String("v0".into()),
+    );
+    assert!(recv_props(m).await.is_empty());
+
+    let mut m = saranga_message::CoreMessage::default();
+    m.properties.insert(
+        "mqtt.user.property.exists".into(),
+        PropertyValue::String("notAnInt".into()),
+    );
+    m.properties.insert(
+        "mqtt.ordered.user.property.0.k0".into(),
+        PropertyValue::String("v0".into()),
+    );
+    assert!(recv_props(m).await.is_empty());
+
+    broker.stop().unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn disconnect_cannot_change_zero_expiry_to_nonzero() {
+    let (broker, address, task) = start(None).await;
+
+    let (mut watcher, _) = Client::open(address, "watcher", true).await;
+    watcher.subscribe("err/will", 0).await;
+
+    // CONNECT v5 with Session Expiry Interval 0 and a will.
+    let (mut c, _) = Client::open_with(
+        address,
+        &connect5("zero-exp", true, 0, Some(("err/will", b"protocol-error"))),
+    )
+    .await;
+    // DISCONNECT trying to set Session Expiry Interval = 60 -> PROTOCOL_ERROR (0x82).
+    c.send(&packet(0xE0, &[0x00, 5, 0x11, 0, 0, 0, 60])).await;
+    assert_eq!(c.packet().await, Some(vec![0xE0, 2, 0x82, 0]));
+    assert_eq!(c.packet().await, None);
+
+    // Failure disconnect also publishes the will.
+    let will = watcher.packet().await.expect("will published on failure");
+    assert!(will.ends_with(b"protocol-error"));
+
+    broker.stop().unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn clean_start_clears_persisted_qos2_caches_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, address, task) = start(Some(dir.path())).await;
+
+    let (mut sub, _) = Client::open(address, "q2clean-sub", false).await;
+    sub.subscribe("q2clean/t", 1).await;
+
+    // Persistent client sends QoS 2 PUBLISH (packet_id = 1) without sending PUBREL.
+    let (mut c, _) = Client::open(address, "q2clean", false).await;
+    let mut body = string("q2clean/t");
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(b"first");
+    c.send(&packet(0x34, &body)).await;
+    assert_eq!(c.packet().await.unwrap(), vec![0x50, 2, 0, 1]);
+    let (_, sub_id, payload) = parse_publish(&sub.packet().await.expect("first delivered"));
+    assert_eq!(payload, b"first");
+    sub.send(&packet(0x40, &sub_id.to_be_bytes())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(c);
+    drop(sub);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    broker.stop().unwrap();
+    task.abort();
+    drop(broker);
+
+    // Restart broker: `publish_cache` is lazily None in memory, but exists in post office.
+    let (broker2, address, task2) = start(Some(dir.path())).await;
+    let (mut sub, _) = Client::open(address, "q2clean-sub", false).await;
+    // Reconnect with clean_start = true: must delete the durable QoS 2 publish cache.
+    let (mut c, _) = Client::open(address, "q2clean", true).await;
+    let mut body2 = string("q2clean/t");
+    body2.extend_from_slice(&1u16.to_be_bytes());
+    body2.extend_from_slice(b"second");
+    c.send(&packet(0x34, &body2)).await;
+    assert_eq!(c.packet().await.unwrap(), vec![0x50, 2, 0, 1]);
+
+    // If the cache was cleared, "second" with packet_id = 1 is delivered (not ignored as duplicate).
+    let (_, _, payload) = parse_publish(&sub.packet().await.expect("second delivered"));
+    assert_eq!(payload, b"second");
+
+    broker2.stop().unwrap();
+    task2.abort();
+}
+
+#[tokio::test]
+async fn zero_expiry_session_cleaned_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, address, task) = start(Some(dir.path())).await;
+
+    // MQTT 3.1.1 clean_session = true sets client_session_expiry_interval = 0.
+    // Subscribing persists the durable session state while connected.
+    let (mut c, _) = Client::open(address, "clean3", true).await;
+    c.subscribe("ephemeral/t", 1).await;
+    assert!(broker.post_office().queue("clean3.ephemeral.t").is_some());
+
+    // Stop broker while client is still connected (ungraceful shutdown).
+    broker.stop().unwrap();
+    task.abort();
+    drop(c);
+    drop(broker);
+
+    // On restart, StateManager::init() scans sessions immediately and removes
+    // the zero-expiry session and its subscription queue.
+    let (broker2, address, task2) = start(Some(dir.path())).await;
+    assert!(
+        broker2.post_office().queue("clean3.ephemeral.t").is_none(),
+        "zero-expiry subscription queue must be cleaned on startup"
+    );
+    let (_c, connack) = Client::open(address, "clean3", false).await;
+    assert_eq!(connack[2], 0, "zero-expiry session must not be present");
+
+    broker2.stop().unwrap();
+    task2.abort();
+}
+
+#[tokio::test]
+async fn escaped_client_id_and_share_dots_do_not_collide() {
+    let (broker, address, task) = start(None).await;
+
+    // Client `a.b` subscribes to `c` -> queue `a\.b.c`.
+    let (mut ab, _) = Client::open(address, "a.b", false).await;
+    ab.subscribe("c", 1).await;
+
+    // Client `a` subscribes to `b/c` -> queue `a.b.c`.
+    let (mut a, _) = Client::open(address, "a", false).await;
+    a.subscribe("b/c", 1).await;
+
+    let (mut p, _) = Client::open(address, "dot-pub", true).await;
+    p.publish("c", b"for-ab", 1).await;
+    p.publish("b/c", b"for-a", 2).await;
+
+    let (_, _, payload_ab) = parse_publish(&ab.packet().await.expect("a.b gets c"));
+    assert_eq!(payload_ab, b"for-ab");
+    assert!(ab.silent_for(200).await, "a.b must not receive b/c");
+
+    let (_, _, payload_a) = parse_publish(&a.packet().await.expect("a gets b/c"));
+    assert_eq!(payload_a, b"for-a");
+    assert!(a.silent_for(200).await, "a must not receive c");
+
+    broker.stop().unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn unsubscribe_and_resubscribe_no_local_release_delivery_state() {
+    let (broker, address, task) = start(None).await;
+
+    // Receive Maximum = 1.
+    let (mut s, _) =
+        Client::open_with(address, &connect5_props("relsub", &[0x21, 0, 1], None)).await;
+    s.send(&subscribe_option("q1", 1)).await;
+    assert_eq!(s.packet().await.unwrap()[0], 0x90);
+    s.send(&subscribe_option("q2", 1)).await;
+    assert_eq!(s.packet().await.unwrap()[0], 0x90);
+
+    let (mut p, _) = Client::open(address, "relpub", true).await;
+    p.publish("q1", b"m1", 1).await;
+    let first = s.packet().await.expect("m1 on q1");
+    assert_eq!(first[0] & 0xF0, 0x30);
+
+    // Enqueue on q2 while Receive Maximum slot is held by q1.
+    p.publish("q2", b"m2", 2).await;
+    assert!(s.silent_for(150).await, "q2 waits for Receive Maximum slot");
+
+    use saranga_protocol_mqtt::codec::{Decoder, Packet, Version};
+    let decode_v5_pub = |mut raw: Vec<u8>| -> (i32, Vec<u8>) {
+        let Packet::Publish(p) = Decoder::for_version(Version::V5)
+            .decode(&mut raw)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected PUBLISH");
+        };
+        (p.packet_id, p.payload)
+    };
+
+    // UNSUBSCRIBE from q1 without PUBACKing m1: frees the slot immediately so q2 delivers.
+    let mut unsub = vec![0, 2, 0];
+    unsub.extend(string("q1"));
+    s.send(&packet(0xA2, &unsub)).await;
+    let mut got_unsuback = false;
+    let mut got_m2 = false;
+    for _ in 0..2 {
+        let pkt = s.packet().await.expect("UNSUBACK and q2 PUBLISH");
+        if pkt[0] == 0xB0 {
+            got_unsuback = true;
+        } else if pkt[0] & 0xF0 == 0x30 {
+            let (id, payload) = decode_v5_pub(pkt);
+            assert_eq!(payload, b"m2");
+            s.send(&packet(0x40, &(id as u16).to_be_bytes())).await;
+            got_m2 = true;
+        }
+    }
+    assert!(got_unsuback && got_m2);
+
+    // Re-SUBSCRIBE changing no_local while a QoS 1 message is unacknowledged
+    // reuses the persisted packet ID instead of allocating a new one.
+    p.publish("q2", b"m3", 3).await;
+    let m3_first = s.packet().await.expect("m3 first delivery");
+    let (id_before, payload) = decode_v5_pub(m3_first);
+    assert_eq!(payload, b"m3");
+
+    // Flip no_local from false to true (option = 0x05 = QoS 1 | no_local).
+    s.send(&subscribe_option("q2", 0x05)).await;
+    let mut redelivered_id = None;
+    for _ in 0..2 {
+        let pkt = s.packet().await.expect("SUBACK and redelivered m3");
+        if pkt[0] & 0xF0 == 0x30 {
+            let (id, payload) = decode_v5_pub(pkt);
+            assert_eq!(payload, b"m3");
+            redelivered_id = Some(id);
+        }
+    }
+    assert_eq!(
+        redelivered_id,
+        Some(id_before),
+        "re-subscribing with changed no_local reuses the same packet ID"
+    );
+
+    broker.stop().unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn qos2_pubrel_and_pubcomp_persist_cache_removal_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (broker, address, task) = start(Some(dir.path())).await;
+
+    let (mut c, _) = Client::open(address, "q2tx", false).await;
+    c.subscribe("q2tx/t", 2).await;
+
+    // Inbound QoS 2: PUBLISH -> PUBREC -> PUBREL -> PUBCOMP.
+    let mut body = string("q2tx/t");
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(b"hello");
+    c.send(&packet(0x34, &body)).await;
+
+    // We receive PUBREC (for our inbound PUBLISH) and outbound PUBLISH (as subscriber).
+    let mut got_pubrec = false;
+    let mut out_id = None;
+    for _ in 0..2 {
+        let pkt = c.packet().await.expect("PUBREC or outbound PUBLISH");
+        if pkt[0] == 0x50 {
+            got_pubrec = true;
+        } else if pkt[0] & 0xF0 == 0x30 {
+            let (_, id, payload) = parse_publish(&pkt);
+            assert_eq!(payload, b"hello");
+            out_id = Some(id);
+        }
+    }
+    assert!(got_pubrec);
+    let out_id = out_id.expect("outbound QoS 2 PUBLISH");
+
+    // Finish inbound QoS 2: PUBREL -> PUBCOMP (transactionally deletes publish_cache entry).
+    c.send(&packet(0x62, &1u16.to_be_bytes())).await;
+    assert_eq!(c.packet().await.unwrap(), vec![0x70, 2, 0, 1]);
+
+    // Finish outbound QoS 2: PUBREC -> PUBREL -> PUBCOMP (transactionally deletes pubrec_cache entry).
+    c.send(&packet(0x50, &out_id.to_be_bytes())).await;
+    assert_eq!(
+        c.packet().await.unwrap(),
+        packet(0x62, &out_id.to_be_bytes())
+    );
+    c.send(&packet(0x70, &out_id.to_be_bytes())).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(c);
+    broker.stop().unwrap();
+    task.abort();
+    drop(broker);
+
+    // Restart: neither publish_cache nor pubrec_cache should resurrect the completed packet IDs.
+    let (broker2, address, task2) = start(Some(dir.path())).await;
+    let (mut c, connack) = Client::open(address, "q2tx", false).await;
+    assert_eq!(connack[2], 1);
+    assert!(
+        c.silent_for(300).await,
+        "completed outbound QoS 2 must not resend PUBREL after restart"
+    );
+
+    // Inbound packet ID 1 is reusable and delivers a new message.
+    let mut body2 = string("q2tx/t");
+    body2.extend_from_slice(&1u16.to_be_bytes());
+    body2.extend_from_slice(b"again");
+    c.send(&packet(0x34, &body2)).await;
+    let mut saw_again = false;
+    for _ in 0..2 {
+        let pkt = c.packet().await.expect("PUBREC and new PUBLISH");
+        if pkt[0] & 0xF0 == 0x30 {
+            let (_, _, payload) = parse_publish(&pkt);
+            assert_eq!(payload, b"again");
+            saw_again = true;
+        }
+    }
+    assert!(saw_again);
+
+    broker2.stop().unwrap();
+    task2.abort();
+}
+
+#[tokio::test]
+async fn stop_cleanup_serializes_with_fast_reconnect() {
+    use saranga_protocol_mqtt::state::{StateManager, lock};
+
+    let (broker, _address, task) = start(None).await;
+    let mgr = Arc::new(StateManager::new(&broker, false, String::new()));
+
+    // Attach an initial zero-expiry session.
+    let (state1, present, _) = mgr.attach_session("fast").unwrap();
+    assert!(!present);
+    lock(&state1).client_session_expiry_interval = 0;
+
+    // Detach for stop: registers `fast` in `expiring` while returning CleanupGuard.
+    let (expiry, _, _, guard) = mgr.detach_for_stop("fast", &state1, true, true);
+    assert_eq!(expiry, 0);
+    let guard = guard.expect("cleanup guard acquired");
+
+    // While cleanup is in flight, scan_sessions/claim_expired cannot double-claim it.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(mgr.claim_expired("fast", now).is_none());
+
+    // A fast reconnect waits on `expiring` until teardown finishes.
+    let reconnect = tokio::spawn({
+        let mgr = mgr.clone();
+        async move {
+            loop {
+                match mgr.attach_session("fast") {
+                    Ok((st, present, _)) => return (st, present),
+                    Err(mut waiting) => {
+                        let _ = waiting.changed().await;
+                    }
+                }
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!reconnect.is_finished(), "reconnect waits for stop cleanup");
+
+    // Complete removal and release guard.
+    assert!(mgr.remove_session_state("fast", &state1).is_some());
+    drop(guard);
+
+    let (state2, present2) = tokio::time::timeout(Duration::from_secs(5), reconnect)
+        .await
+        .expect("reconnect unblocked")
+        .unwrap();
+    assert!(!present2, "fresh session after cleanup");
+    assert!(!Arc::ptr_eq(&state1, &state2));
+
+    // A stale remove_session_state with state1 must NOT remove state2.
+    assert!(mgr.remove_session_state("fast", &state1).is_none());
+    assert!(mgr.has_session_state("fast"));
+
     broker.stop().unwrap();
     task.abort();
 }

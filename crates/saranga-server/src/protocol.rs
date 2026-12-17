@@ -656,37 +656,46 @@ pub async fn detect_and_serve(
 /// The protocol a connection speaks, from its first bytes.
 pub(crate) async fn detect(
     broker: &Broker,
-    mut stream: Box<dyn Stream>,
+    stream: Box<dyn Stream>,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
     info: ConnectionInfo,
     acceptor: Arc<Acceptor>,
 ) -> Option<(Arc<dyn ProtocolManager>, Connection)> {
     let enabled = broker.protocols_for(&acceptor);
-    // `handshake-timeout`: a client that sends too little is closed.
-    let Some(mut header) = read_header(&mut stream, acceptor.handshake_timeout).await else {
-        tracing::debug!(?peer, "connection closed before its protocol was known");
-        return None;
+    // `HandshakeTimeoutHandler`: a single connection-scoped deadline spans
+    // initial detection, any HTTP/WebSocket upgrade, and post-upgrade
+    // protocol detection.
+    let handshake = async {
+        let mut stream = stream;
+        let Some(mut header) = read_header(&mut stream).await else {
+            tracing::debug!(?peer, "connection closed before its protocol was known");
+            return None;
+        };
+        // An HTTP request: a WebSocket upgrade, inside which the protocol is
+        // detected again (`switchToHttp`, `WebSocketServerHandler`).
+        if saranga_transport::websocket::is_http(&header) {
+            stream = upgrade(stream, header, &acceptor, &enabled).await?;
+            header = read_header(&mut stream).await?;
+        }
+        Some((stream, header))
     };
-    // An HTTP request: a WebSocket upgrade, inside which the protocol is
-    // detected again (`switchToHttp`, `WebSocketServerHandler`).
-    if saranga_transport::websocket::is_http(&header) {
-        // The request and the header inside the WebSocket each have the
-        // same time again, so a client that sends part of either does not
-        // stay.
-        let upgraded = upgrade(stream, header, &acceptor, &enabled);
-        stream = match acceptor.handshake_timeout {
-            Some(t) => match tokio::time::timeout(t, upgraded).await {
-                Ok(s) => s,
-                Err(_) => {
-                    tracing::debug!(?peer, "HTTP upgrade not done within the handshake timeout");
-                    None
-                }
-            },
-            None => upgraded.await,
-        }?;
-        header = read_header(&mut stream, acceptor.handshake_timeout).await?;
-    }
+    let (stream, header) = match acceptor.handshake_timeout {
+        Some(t) => match tokio::time::timeout(t, handshake).await {
+            Ok(Some(res)) => res,
+            Ok(None) => return None,
+            Err(_) => {
+                tracing::error!(
+                    "AMQ224088: Timeout ({} seconds) on acceptor \"{}\" during protocol handshake with {} has occurred.",
+                    t.as_secs(),
+                    acceptor.name,
+                    info.remote_address
+                );
+                return None;
+            }
+        },
+        None => handshake.await?,
+    };
     let manager = enabled
         .iter()
         .find(|p| p.is_protocol(&header))
@@ -714,25 +723,18 @@ pub(crate) async fn detect(
     Some((manager, connection))
 }
 
-/// The first 8 bytes a client sends, within `timeout` if given.
-async fn read_header(stream: &mut Box<dyn Stream>, timeout: Option<Duration>) -> Option<Vec<u8>> {
+/// The first 8 bytes a client sends.
+async fn read_header(stream: &mut Box<dyn Stream>) -> Option<Vec<u8>> {
     let mut header = Vec::with_capacity(8);
-    let read = async {
-        while header.len() < 8 {
-            let mut chunk = [0u8; 8];
-            let want = 8 - header.len();
-            match stream.read(&mut chunk[..want]).await {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => header.extend_from_slice(&chunk[..n]),
-            }
+    while header.len() < 8 {
+        let mut chunk = [0u8; 8];
+        let want = 8 - header.len();
+        match stream.read(&mut chunk[..want]).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => header.extend_from_slice(&chunk[..n]),
         }
-        true
-    };
-    let complete = match timeout {
-        Some(t) => tokio::time::timeout(t, read).await.unwrap_or(false),
-        None => read.await,
-    };
-    complete.then_some(header)
+    }
+    Some(header)
 }
 
 /// Answers an HTTP request with the WebSocket handshake, offering the

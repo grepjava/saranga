@@ -45,6 +45,8 @@ pub const HDR_GROUP_ID: &str = "_AMQ_GROUP_ID";
 pub const HDR_GROUP_SEQUENCE: &str = "_AMQ_GROUP_SEQUENCE";
 /// `Message.HDR_LARGE_BODY_SIZE`.
 pub const HDR_LARGE_BODY_SIZE: &str = "_AMQ_LARGE_SIZE";
+/// `Message.HDR_REDISTRIBUTION_DELIVERY_COUNT`.
+pub const HDR_REDISTRIBUTION_DELIVERY_COUNT: &str = "_AMQ_REDISTRIBUTION_DELIVERY_COUNT";
 
 /// `System.currentTimeMillis`.
 pub fn now_millis() -> i64 {
@@ -110,6 +112,35 @@ pub fn orig_message_id(message: &CoreMessage) -> Option<i64> {
 /// `CoreMessage.getScheduledDeliveryTime`: 0 when unset.
 pub fn scheduled_delivery_time(message: &CoreMessage) -> i64 {
     long_property(message, HDR_SCHEDULED_DELIVERY_TIME).unwrap_or(0)
+}
+
+/// `Message.getRedistributionDeliveryCount`: 0 when unset or negative.
+pub fn redistribution_delivery_count(message: &CoreMessage) -> i32 {
+    long_property(message, HDR_REDISTRIBUTION_DELIVERY_COUNT)
+        .map(|v| (v as i32).max(0))
+        .unwrap_or(0)
+}
+
+/// `PostOfficeImpl.applyRedistributionDeliveryCount`: applies the delivery
+/// count carried over by a redistribution to `r`, when `q` is a non-internal
+/// queue configured to preserve it.
+pub fn apply_redistribution_delivery_count(q: &crate::queue::Queue, r: &mut MessageRef) {
+    if !q.config().internal && q.settings().preserve_delivery_count_on_redistribution {
+        let count = redistribution_delivery_count(r.message.core());
+        if count > 0 {
+            r.delivery_count = count;
+        }
+    }
+}
+
+/// Default wire version for embedding AMQP messages over Core bridges
+/// (`ARTEMIS_AMQP_EMBED_WIRE_VERSION`: `"1"` -> `1`, `"2"` -> `2`, default `2`).
+pub fn default_amqp_embed_wire_version() -> u8 {
+    match std::env::var("ARTEMIS_AMQP_EMBED_WIRE_VERSION").as_deref() {
+        Ok("1") => 1,
+        Ok("2") | Err(_) => 2,
+        Ok(_) => 2,
+    }
 }
 
 /// `Message.isExpired`.
@@ -202,6 +233,7 @@ pub fn make_copy(
     }
     copy.expiration = 0;
     p.remove(&SimpleString::from(HDR_ROUTING_TYPE));
+    p.remove(&SimpleString::from(HDR_REDISTRIBUTION_DELIVERY_COUNT));
     if expiry {
         p.insert(HDR_ACTUAL_EXPIRY_TIME.into(), PropertyValue::Long(now));
     }
@@ -245,6 +277,12 @@ pub trait NativeMessage: Send + Sync + fmt::Debug {
 
     /// The record its persister writes to the journal and to pages.
     fn persisted(&self) -> PersistedMessage;
+
+    /// The record its persister writes for bridge embedding over a peer
+    /// speaking `embed_wire_version` (`1` for pre-2.58.0, `2` for 2.58.0+).
+    fn persisted_for_wire(&self, _embed_wire_version: u8) -> PersistedMessage {
+        self.persisted()
+    }
 
     /// `getEncodeSize`.
     fn encode_size(&self) -> usize;
@@ -812,5 +850,31 @@ mod expiry_tests {
         let mut m = CoreMessage::default();
         apply_expiry_delay(&mut m, &s, now);
         assert_eq!(m.expiration, now.wrapping_add(i64::MAX));
+    }
+
+    #[test]
+    fn redistribution_delivery_count_and_make_copy() {
+        let mut m = CoreMessage::default();
+        assert_eq!(redistribution_delivery_count(&m), 0);
+
+        m.properties.insert(
+            SimpleString::from(HDR_REDISTRIBUTION_DELIVERY_COUNT),
+            PropertyValue::Int(-3),
+        );
+        assert_eq!(redistribution_delivery_count(&m), 0);
+
+        m.properties.insert(
+            SimpleString::from(HDR_REDISTRIBUTION_DELIVERY_COUNT),
+            PropertyValue::Int(4),
+        );
+        assert_eq!(redistribution_delivery_count(&m), 4);
+
+        let copy = make_copy(&m, 99, "DLA", "q", false, true, 1000);
+        assert_eq!(redistribution_delivery_count(&copy), 0);
+        assert!(
+            copy.properties
+                .get_str(HDR_REDISTRIBUTION_DELIVERY_COUNT)
+                .is_none()
+        );
     }
 }

@@ -70,7 +70,7 @@ pub const ACK_RETRY: u8 = 53;
 /// `MQTT_PACKET_ID_CORRELATION` (`PacketIdCorrelationKey`).
 pub const MQTT_PACKET_ID_CORRELATION: u8 = 54;
 
-/// Every user record type Artemis 2.57.0 defines, with its Java name.
+/// Every user record type Artemis 2.58.0 defines, with its Java name.
 pub const ALL: [(u8, &str); 34] = [
     (GROUP_RECORD, "GROUP_RECORD"),
     (QUEUE_BINDING_RECORD, "QUEUE_BINDING_RECORD"),
@@ -113,11 +113,24 @@ pub fn name(user_type: u8) -> Option<&'static str> {
     ALL.iter().find(|(t, _)| *t == user_type).map(|(_, n)| *n)
 }
 
+/// `JournalRecordIds.recordTypeName(byte)`: short display name of a user record
+/// type (`54` -> `"MQTT_CORRELATION"`, others strip `"_RECORD"`, unknown ->
+/// `"UNKNOWN"`).
+pub fn record_type_name(user_type: u8) -> String {
+    match user_type {
+        MQTT_PACKET_ID_CORRELATION => "MQTT_CORRELATION".to_owned(),
+        _ => match name(user_type) {
+            Some(n) => n.replace("_RECORD", ""),
+            None => "UNKNOWN".to_owned(),
+        },
+    }
+}
+
 /// `PersisterIDs`: the first byte of an `ADD_MESSAGE_PROTOCOL` record says
 /// which persister wrote the rest.
 pub mod persister {
     /// `PersisterIDs.MAX_PERSISTERS`.
-    pub const MAX_PERSISTERS: u8 = 5;
+    pub const MAX_PERSISTERS: u8 = 7;
     /// `LargeMessagePersister`. It writes no ID byte: `ADD_LARGE_MESSAGE`
     /// records are always Core large messages.
     pub const CORE_LARGE_MESSAGE: u8 = 0;
@@ -131,6 +144,10 @@ pub mod persister {
     pub const AMQP_LARGE_MESSAGE: u8 = 4;
     /// `AMQPMessagePersisterV3`: adds the expiration.
     pub const AMQP_MESSAGE_V3: u8 = 5;
+    /// `AMQPMessagePersisterV4`: map-based metadata encoding.
+    pub const AMQP_MESSAGE_V4: u8 = 6;
+    /// `AMQPLargeMessagePersisterV2`: map-based metadata encoding.
+    pub const AMQP_LARGE_MESSAGE_V2: u8 = 7;
 }
 
 #[cfg(test)]
@@ -145,5 +162,26 @@ mod tests {
             assert_eq!(name(id), Some(n));
         }
         assert_eq!(name(23), None);
+    }
+
+    #[test]
+    fn record_type_names_match_artemis() {
+        assert_eq!(record_type_name(GROUP_RECORD), "GROUP");
+        assert_eq!(record_type_name(QUEUE_BINDING_RECORD), "QUEUE_BINDING");
+        assert_eq!(
+            record_type_name(ADD_MESSAGE_PROTOCOL),
+            "ADD_MESSAGE_PROTOCOL"
+        );
+        assert_eq!(
+            record_type_name(ADDRESS_SETTING_RECORD_JSON),
+            "ADDRESS_SETTING_JSON"
+        );
+        assert_eq!(record_type_name(ACK_RETRY), "ACK_RETRY");
+        assert_eq!(
+            record_type_name(MQTT_PACKET_ID_CORRELATION),
+            "MQTT_CORRELATION"
+        );
+        assert_eq!(record_type_name(23), "UNKNOWN");
+        assert_eq!(record_type_name(0), "UNKNOWN");
     }
 }

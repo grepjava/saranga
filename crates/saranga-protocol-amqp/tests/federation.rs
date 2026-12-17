@@ -283,3 +283,161 @@ async fn a_missing_queue_is_federated_once_added() {
     stop(me).await;
     stop(peer).await;
 }
+
+/// Address policy with `auto-create="false"` refuses a missing address on the
+/// peer (even when the peer allows auto-create-addresses), and recovers once
+/// the address is created on the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn address_policy_auto_create_false_refuses_missing_address_until_created() {
+    let d = dirs();
+    let lp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let lc = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let pp = lp.local_addr().unwrap().port();
+    let peer = start(
+        d.0.path(),
+        lp,
+        r##"<address-settings>
+             <address-setting match="#">
+               <auto-create-addresses>true</auto-create-addresses>
+             </address-setting>
+           </address-settings>"##,
+    )
+    .await;
+    let me = start(
+        d.1.path(),
+        lc,
+        &format!(
+            r#"<addresses>
+                 <address name="dyn-topic"><multicast/></address>
+               </addresses>
+               <broker-connections>
+                 <amqp-connection uri="tcp://127.0.0.1:{pp}" name="to-peer" retry-interval="100">
+                   <federation>
+                     <local-address-policy name="no-auto-create" max-hops="1" auto-create="false">
+                       <include address-match="dyn-topic"/>
+                     </local-address-policy>
+                   </federation>
+                 </amqp-connection>
+               </broker-connections>"#
+        ),
+    )
+    .await;
+    wait_until("connected", || connected(&me)).await;
+
+    let (_cm, sm) = session(me.port).await;
+    sm.create_queue(
+        QueueConfiguration::new("dyn-sub")
+            .address("dyn-topic")
+            .routing_type(RoutingType::Multicast),
+    )
+    .await
+    .unwrap();
+    let consumer = sm.create_consumer("dyn-sub", None, false).await.unwrap();
+
+    // Give the receiver time to attempt attach and be refused with NOT_FOUND.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        peer.broker
+            .post_office()
+            .address_info("dyn-topic")
+            .is_none(),
+        "peer must not auto-create address when policy auto-create=false"
+    );
+
+    // Manually create the multicast address on the peer; federation should recover.
+    peer.broker
+        .post_office()
+        .add_or_update_address(
+            "dyn-topic",
+            saranga_server::postoffice::RoutingTypes::of(saranga_server::RoutingType::Multicast),
+            false,
+            false,
+        )
+        .unwrap();
+    let fed_queue = format!(
+        "federation.to-peer.policy.no-auto-create.address.dyn-topic.node.{}",
+        me.broker.node_id()
+    );
+    wait_until("federation binding after address creation", || {
+        consumers(&peer, &fed_queue) == 1
+    })
+    .await;
+
+    let (_cp, sp) = session(peer.port).await;
+    send(&sp, "dyn-topic", 2).await;
+    assert_eq!(drain(&consumer, 2).await, ["m0", "m1"]);
+    consumer.close().await;
+    stop(me).await;
+    stop(peer).await;
+}
+
+/// Queue policy with `auto-create="true"` creates a missing queue on the peer
+/// with the policy's `auto-delete` settings and federates messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_policy_auto_create_true_creates_missing_queue_with_auto_delete_settings() {
+    let d = dirs();
+    let lp = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let lc = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let pp = lp.local_addr().unwrap().port();
+    let peer = start(
+        d.0.path(),
+        lp,
+        r##"<address-settings>
+             <address-setting match="#">
+               <auto-create-queues>true</auto-create-queues>
+               <auto-create-addresses>true</auto-create-addresses>
+             </address-setting>
+           </address-settings>"##,
+    )
+    .await;
+    let me = start(
+        d.1.path(),
+        lc,
+        &format!(
+            r##"<addresses>
+                  <address name="auto-q"><anycast><queue name="auto-q"/></anycast></address>
+                </addresses>
+                <broker-connections>
+                  <amqp-connection uri="tcp://127.0.0.1:{pp}" name="to-peer" retry-interval="100">
+                    <federation>
+                      <local-queue-policy name="auto-q-policy"
+                          auto-create="true"
+                          auto-delete="true"
+                          auto-delete-delay="60000"
+                          auto-delete-message-count="42">
+                        <include address-match="#" queue-match="auto-q"/>
+                      </local-queue-policy>
+                    </federation>
+                  </amqp-connection>
+                </broker-connections>"##
+        ),
+    )
+    .await;
+    wait_until("connected", || connected(&me)).await;
+    assert!(peer.broker.post_office().queue("auto-q").is_none());
+
+    let (_cm, sm) = session(me.port).await;
+    let consumer = sm.create_consumer("auto-q", None, false).await.unwrap();
+
+    wait_until("peer auto-created queue with federation consumer", || {
+        consumers(&peer, "auto-q") == 1
+    })
+    .await;
+    let peer_q = peer
+        .broker
+        .post_office()
+        .queue("auto-q")
+        .expect("auto-created queue");
+    let cfg = peer_q.config();
+    assert!(cfg.auto_created);
+    assert!(cfg.auto_delete);
+    assert_eq!(cfg.auto_delete_delay, 60_000);
+    assert_eq!(cfg.auto_delete_message_count, 42);
+
+    let (_cp, sp) = session(peer.port).await;
+    send(&sp, "auto-q", 3).await;
+    assert_eq!(drain(&consumer, 3).await, ["m0", "m1", "m2"]);
+    consumer.close().await;
+    stop(me).await;
+    stop(peer).await;
+}

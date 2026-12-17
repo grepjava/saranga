@@ -9,7 +9,7 @@
 set -euo pipefail
 
 GROUP="${1:?usage: packet-fixtures.sh <Group>}"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="${ARTEMIS_DIST:-$ROOT/reference/activemq-artemis/artemis-distribution/target/apache-artemis-$VERSION-bin/apache-artemis-$VERSION}"
 SRC="$ROOT/tests/golden-gen/packets/${GROUP}Fixtures.java"

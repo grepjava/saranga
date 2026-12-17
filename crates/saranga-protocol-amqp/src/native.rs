@@ -221,6 +221,10 @@ impl NativeMessage for AmqpNative {
         self.message.persisted()
     }
 
+    fn persisted_for_wire(&self, embed_wire_version: u8) -> PersistedMessage {
+        self.message.persisted_for_wire(embed_wire_version)
+    }
+
     fn encode_size(&self) -> usize {
         self.message.encode_size()
     }
@@ -440,7 +444,15 @@ impl NativeMessage for AmqpNative {
                     m.remove_extra_property(HDR_VALIDATED_USER);
                     reencode = true;
                 }
-                k if k.starts_with(HDR_ROUTE_TO_IDS) || k.starts_with("_AMQ_") => {
+                k if k.starts_with(HDR_ROUTE_TO_IDS) => {
+                    m.remove_extra_property(k);
+                }
+                k if k.starts_with("_AMQ_") => {
+                    if m.remove_annotation(&crate::message::to_annotation_name(k))
+                        .is_some()
+                    {
+                        reencode = true;
+                    }
                     m.remove_extra_property(k);
                 }
                 k => {
@@ -523,5 +535,92 @@ mod tests {
         binary.extend_from_slice(text);
         let data = AmqpNative::arc(AmqpMessage::new(0, section(0x75, &binary), 0).unwrap());
         assert_eq!(data.string_body(), None);
+    }
+
+    #[test]
+    fn persisted_for_wire_switches_between_v1_and_v2() {
+        use saranga_storage::ids::persister;
+
+        let mut raw = Vec::new();
+        crate::message::encode_section(
+            crate::messaging::section::AMQP_VALUE,
+            Value::string("hi"),
+            &mut raw,
+        );
+        let mut msg = AmqpMessage::new(0, raw, 0).unwrap();
+        msg.set_message_id(10);
+        let native = AmqpNative::new(msg);
+        assert_eq!(
+            native.persisted_for_wire(1).persister_id(),
+            persister::AMQP_MESSAGE_V3
+        );
+        assert_eq!(
+            native.persisted_for_wire(2).persister_id(),
+            persister::AMQP_MESSAGE_V4
+        );
+    }
+
+    #[test]
+    fn redistribution_delivery_count_added_and_removed_cleanly() {
+        use saranga_server::message::{HDR_REDISTRIBUTION_DELIVERY_COUNT, make_copy};
+
+        let mut raw = Vec::new();
+        crate::message::encode_section(
+            crate::messaging::section::AMQP_VALUE,
+            Value::string("redist"),
+            &mut raw,
+        );
+        let mut msg = AmqpMessage::new(0, raw, 0).unwrap();
+        msg.set_message_id(1);
+        msg.set_address("q".into());
+        let native = AmqpNative::new(msg);
+
+        // Add `_AMQ_REDISTRIBUTION_DELIVERY_COUNT`: sets both extra_properties and annotation.
+        let before = native.view();
+        let mut after = before.clone();
+        after.properties.insert(
+            HDR_REDISTRIBUTION_DELIVERY_COUNT.into(),
+            PropertyValue::Int(3),
+        );
+        let with_count = native.updated(&before, &after);
+        let amqp_with = with_count
+            .as_any()
+            .downcast_ref::<AmqpNative>()
+            .expect("AmqpNative");
+        assert_eq!(
+            amqp_with
+                .message
+                .extra_properties()
+                .and_then(|e| e.get(&SimpleString::from(HDR_REDISTRIBUTION_DELIVERY_COUNT))),
+            Some(&PropertyValue::Int(3))
+        );
+        assert_eq!(
+            amqp_with
+                .message
+                .annotation("x-opt-REDISTRIBUTION-DELIVERY-COUNT"),
+            Some(Value::Int(3))
+        );
+
+        // Removing via `make_copy` strips both extra property and annotation.
+        let before_copy = with_count.view();
+        let after_copy = make_copy(&before_copy, 2, "DLA", "q", false, true, 100);
+        let copied = with_count.updated(&before_copy, &after_copy);
+        let amqp_copied = copied
+            .as_any()
+            .downcast_ref::<AmqpNative>()
+            .expect("AmqpNative");
+        assert_eq!(
+            amqp_copied
+                .message
+                .extra_properties()
+                .and_then(|e| e.get(&SimpleString::from(HDR_REDISTRIBUTION_DELIVERY_COUNT))),
+            None
+        );
+        assert_eq!(
+            amqp_copied
+                .message
+                .annotation("x-opt-REDISTRIBUTION-DELIVERY-COUNT"),
+            None
+        );
     }
 }

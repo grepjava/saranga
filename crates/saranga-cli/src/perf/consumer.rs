@@ -19,6 +19,7 @@ use crate::client::jmsapi::{Conn, ConnFactory, Cons, Sess};
 #[derive(Clone, Debug)]
 pub struct ConsumerConfig {
     pub transacted: bool,
+    pub commit_interval: i64,
     pub shared: usize,
     pub durable: bool,
     pub connections: usize,
@@ -119,7 +120,14 @@ impl ListenerBenchmark {
                     } else {
                         session.consumer(dest, None, ConsumerKind::Plain).await?
                     };
-                    b.listen(session, consumer, &clock).await?;
+                    b.listen(
+                        session,
+                        consumer,
+                        config.transacted,
+                        config.commit_interval,
+                        &clock,
+                    )
+                    .await?;
                 }
             } else {
                 let Destination::Topic(topic) = dest else {
@@ -145,7 +153,14 @@ impl ListenerBenchmark {
                         };
                         let consumer = session.consumer(dest, None, kind).await?;
                         let unsubscribe = config.durable.then(|| session.clone());
-                        b.listen(session, consumer, &clock).await?;
+                        b.listen(
+                            session,
+                            consumer,
+                            config.transacted,
+                            config.commit_interval,
+                            &clock,
+                        )
+                        .await?;
                         if let Some(s) = unsubscribe {
                             b.unsubscribe.push((s, name.clone()));
                         }
@@ -158,10 +173,18 @@ impl ListenerBenchmark {
 
     /// A `RecordingMessageListener` on the consumer, its session started
     /// as the started connection starts the sessions made on it.
-    async fn listen(&mut self, session: Sess, consumer: Cons, clock: &Clock) -> anyhow::Result<()> {
+    async fn listen(
+        &mut self,
+        session: Sess,
+        consumer: Cons,
+        transacted: bool,
+        commit_interval: i64,
+        clock: &Clock,
+    ) -> anyhow::Result<()> {
         session.start().await?;
         let stats = Arc::new(ListenerStats {
             received: AtomicI64::new(0),
+            negative_latencies: AtomicI64::new(0),
             latencies: Default::default(),
             fatal: self.fatal.clone(),
         });
@@ -169,6 +192,8 @@ impl ListenerBenchmark {
         let listener = Listener {
             session,
             consumer,
+            transacted,
+            commit_interval,
             stats,
             limiter: self.limiter.clone(),
             clock: clock.clone(),
@@ -244,6 +269,8 @@ impl ListenerBenchmark {
 struct Listener {
     session: Sess,
     consumer: Cons,
+    transacted: bool,
+    commit_interval: i64,
     stats: Arc<ListenerStats>,
     limiter: Option<Arc<Limiter>>,
     clock: Clock,
@@ -251,10 +278,13 @@ struct Listener {
 }
 
 impl Listener {
-    /// Each message: counted, its latency recorded, then acknowledged as
-    /// the session acknowledges after `onMessage` (in its transaction when
-    /// transacted, which is never committed).
+    /// Each message: counted, its latency recorded (counting negative
+    /// latencies rather than recording them), acknowledged, and committed
+    /// every `commit_interval.max(1)` messages when transacted, plus any
+    /// remaining uncommitted messages on close.
     async fn run(self) {
+        let commit_every = self.commit_interval.max(1);
+        let mut uncommitted: i64 = 0;
         while !self.stop.load(Ordering::Acquire) {
             let (message, ack) = match self
                 .session
@@ -270,12 +300,33 @@ impl Listener {
             }
             self.stats.received.fetch_add(1, Ordering::Relaxed);
             match message.long_property("time") {
-                Some(start) => self.stats.latencies.record(self.clock.now() - start),
+                Some(start) => {
+                    let elapsed = self.clock.now() - start;
+                    if elapsed < 0 {
+                        self.stats
+                            .negative_latencies
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.stats.latencies.record(elapsed);
+                    }
+                }
                 None => self.stats.fatal.store(true, Ordering::Relaxed),
             }
             if self.session.acknowledge(&self.consumer, ack).await.is_err() {
                 self.stats.fatal.store(true, Ordering::Relaxed);
             }
+            if self.transacted {
+                uncommitted += 1;
+                if uncommitted >= commit_every {
+                    uncommitted = 0;
+                    if self.session.commit().await.is_err() {
+                        self.stats.fatal.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if self.transacted && uncommitted > 0 && self.session.commit().await.is_err() {
+            self.stats.fatal.store(true, Ordering::Relaxed);
         }
     }
 }

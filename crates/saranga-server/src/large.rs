@@ -586,6 +586,34 @@ enum Backing {
     Memory(Arc<[u8]>),
 }
 
+/// `ActiveMQAMQPLargeMessageBodyTooSmallException` (`AMQ119301`): the stored
+/// large body is smaller than the body size recorded for the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortBody {
+    pub message_id: i64,
+    pub readable: u64,
+    pub recorded: u64,
+}
+
+impl std::fmt::Display for ShortBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AMQ119301: large message {} cannot be delivered, its body ended after {} bytes but the message records a body size of {} bytes",
+            self.message_id, self.readable, self.recorded
+        )
+    }
+}
+
+impl std::error::Error for ShortBody {}
+
+/// Whether `e` indicates a stored large body shorter than its recorded size.
+pub fn is_short_body(e: &io::Error) -> bool {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<ShortBody>())
+        .is_some()
+}
+
 /// A complete large-message body.
 #[derive(Debug)]
 pub struct LargeBody {
@@ -629,12 +657,25 @@ impl LargeBody {
     }
 
     /// The whole body (`getReadOnlyBodyBuffer`), for when a large message
-    /// has to become a regular one.
+    /// has to become a regular one. Returns an [`io::ErrorKind::UnexpectedEof`]
+    /// wrapping [`ShortBody`] when the stored body is shorter than
+    /// [`size`](Self::size).
     pub fn read_all(&self) -> io::Result<Vec<u8>> {
-        match &self.backing {
-            Backing::File(p) => crate::blocking::read_file(p),
-            Backing::Memory(m) => Ok(m.to_vec()),
+        let bytes = match &self.backing {
+            Backing::File(p) => crate::blocking::read_file(p)?,
+            Backing::Memory(m) => m.to_vec(),
+        };
+        if (bytes.len() as u64) < self.size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                ShortBody {
+                    message_id: self.id,
+                    readable: bytes.len() as u64,
+                    recorded: self.size,
+                },
+            ));
         }
+        Ok(bytes)
     }
 
     /// `LargeBody.copyInto`: the body of a copy with its own ID. As
@@ -934,6 +975,25 @@ mod tests {
         let mut w = mem.create(1, true).unwrap();
         w.append(b"abc").unwrap();
         assert_eq!(w.finish().unwrap().read_all().unwrap(), b"abc");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn short_body_returns_dedicated_error() {
+        let d = dir("short-body");
+        let store = LargeMessageStore::new(d.clone(), false);
+        assert!(store.start().unwrap().is_empty());
+        let mut w = store.create(42, true).unwrap();
+        w.append(b"0123456789").unwrap();
+        let body = w.finish().unwrap();
+        assert_eq!(body.size(), 10);
+        // Truncate the stored body file below its recorded size.
+        fs::write(d.join("42.msg"), b"0123").unwrap();
+        let err = body.read_all().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(is_short_body(&err));
+        assert!(err.to_string().contains("AMQ119301"));
+        drop(body);
         let _ = fs::remove_dir_all(&d);
     }
 }

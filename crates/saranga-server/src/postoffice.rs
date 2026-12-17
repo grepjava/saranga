@@ -1739,10 +1739,9 @@ impl PostOffice {
         new.configuration_managed = wanted.configuration_managed;
         new.user = wanted.user;
         new.ring_size = wanted.ring_size;
-        // An empty filter is no filter (`FilterImpl.createFilter("")`). The
-        // new one routes, but the queue's configuration keeps the old text
-        // (`QueueImpl.setFilter`).
+        // An empty filter is no filter (`FilterImpl.createFilter("")`).
         let filter_string = wanted.filter_string.filter(|f| !f.trim().is_empty());
+        new.filter_string = filter_string.clone();
         let filter = if filter_string == queue.filter_string() {
             None
         } else {
@@ -1756,17 +1755,10 @@ impl PostOffice {
             && !new.temporary
             && let Some(s) = self.ids.storage()
         {
-            // The filter the queue routes with. Artemis journals the stale
-            // one from its QueueConfiguration; see COMPAT.md.
-            let mut journalled = new.clone();
-            journalled.filter_string = match &filter {
-                Some((text, _)) => text.clone(),
-                None => queue.filter_string(),
-            };
             s.update_binding(
                 queue.id(),
                 crate::storage::ids::QUEUE_BINDING_RECORD,
-                crate::recovery::queue_binding(&journalled),
+                crate::recovery::queue_binding(&new),
             )
             .map_err(Self::io)?;
         }
@@ -3736,6 +3728,20 @@ impl PostOffice {
         // The message needs a new ID; its internal properties go.
         let mut core = message.message.core().clone();
         core.message_id = self.ids.next();
+        let redelivery_key =
+            saranga_buffer::SimpleString::from(crate::message::HDR_REDISTRIBUTION_DELIVERY_COUNT);
+        if originating
+            .settings()
+            .preserve_delivery_count_on_redistribution
+            && message.delivery_count > 0
+        {
+            core.properties.insert(
+                redelivery_key,
+                saranga_buffer::PropertyValue::Int(message.delivery_count),
+            );
+        } else {
+            core.properties.remove(&redelivery_key);
+        }
         let Some(copied) = message.message.copy(core) else {
             // A large body that cannot be copied is not redistributed rather
             // than route a copy with no recoverable body; the message stays

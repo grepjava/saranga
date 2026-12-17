@@ -39,13 +39,67 @@ fn platform_ping_defaults(expected: String) -> String {
         )
 }
 
+/// Adapts the Artemis 2.57 golden properties to 2.58's added defaults.
+fn artemis_258_defaults(expected: String) -> String {
+    let mut out = String::with_capacity(expected.len() + 256);
+    for line in expected.lines() {
+        if line == "viewPermissionMethodMatchPattern=^(get|is|count|list|browse|query).*$" {
+            out.push_str(
+                "viewPermissionMethodMatchPattern=^(get|is|count|list|browse|query|canInvoke).*$\n",
+            );
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        if let Some((prefix, _)) = line.split_once(".prefetchPageMessages=") {
+            out.push_str(prefix);
+            out.push_str(".preserveDeliveryCountOnRedistribution=false\n");
+        } else if line.starts_with("clusterConfigurations.")
+            && let Some((prefix, _)) = line.split_once(".retryIntervalMultiplier=")
+        {
+            out.push_str(prefix);
+            out.push_str(".scaleDownReaperGraceTicks=10\n");
+            out.push_str(prefix);
+            out.push_str(".scaleDownReaperMaxAttempts=30\n");
+            out.push_str(prefix);
+            out.push_str(".scaleDownReaperPeriod=1000\n");
+        } else if line.starts_with("clusterConfigurations.")
+            && let Some((prefix, _)) = line.split_once(".topologyScannerAttempts=")
+        {
+            out.push_str(prefix);
+            out.push_str(".treatDisconnectAsPermanent=true\n");
+        }
+    }
+    // Artemis 2.58 added autoCreate/autoDelete* to AMQPFederationQueuePolicyElement.hashCode(),
+    // changing the HashSet bucket order of lqp1 and lqp2 in full-config.
+    let lqp2_block = "\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp2.includeFederated=false\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp2.includes.addresstheQueue.addressMatch=address\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp2.includes.addresstheQueue.name=addresstheQueue\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp2.includes.addresstheQueue.queueMatch=theQueue\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp2.name=lqp2\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp2.transformerConfiguration.className=class-another\n";
+    let lqp1_block = "\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.includeFederated=false\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.includes.testtracking.addressMatch=test\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.includes.testtracking.name=testtracking\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.includes.testtracking.queueMatch=tracking\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.name=lqp1\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.priorityAdjustment=1\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.properties.amqpCredits=1\n\
+AMQPConnections.federation-test.federations.federation-test.localQueuePolicies.lqp1.transformerConfiguration.className=class-another\n";
+    let old_order = format!("{lqp2_block}{lqp1_block}");
+    let new_order = format!("{lqp1_block}{lqp2_block}");
+    out.replace(&old_order, &new_order)
+}
+
 fn export(case: &str) -> (String, String, Option<ExportError>) {
     let dir = golden_dir();
     let xml = std::fs::read_to_string(dir.join(format!("{case}.xml"))).unwrap();
     let expected = std::fs::read_to_string(dir.join(format!("{case}.properties")))
         .unwrap()
         .replace("\r\n", "\n");
-    let expected = platform_ping_defaults(expected);
+    let expected = artemis_258_defaults(platform_ping_defaults(expected));
     let url = line_value(&expected, "configurationUrl");
     let config = read_configuration(
         &xml,
@@ -244,7 +298,7 @@ fn export_with_properties(case: &str) -> (String, String) {
     let expected = std::fs::read_to_string(dir.join(format!("{case}.properties")))
         .unwrap()
         .replace("\r\n", "\n");
-    let expected = platform_ping_defaults(expected);
+    let expected = artemis_258_defaults(platform_ping_defaults(expected));
     let url = line_value(&expected, "configurationUrl");
     let mut config = read_configuration(
         &xml,

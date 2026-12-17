@@ -9,7 +9,7 @@
 # scripts/build-artemis.sh.
 set -euo pipefail
 
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/reference/activemq-artemis/artemis-distribution/target/apache-artemis-$VERSION-bin/apache-artemis-$VERSION"
 native() { command -v cygpath >/dev/null && cygpath -m "$1" || echo "$1"; }

@@ -15,7 +15,7 @@ BEFORE="${1:?usage: persistence.sh <before> <after> [stop|kill] [test...]}"
 AFTER="${2:?usage: persistence.sh <before> <after> [stop|kill] [test...]}"
 MODE="${3:-stop}"
 shift 3 || shift $#
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="saranga/artemis-ref:$VERSION"
 NAME="saranga-persistence"

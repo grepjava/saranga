@@ -1947,9 +1947,7 @@ fn connection_to_wire(c: &FederationConnectionConfig) -> wire::FederationConnect
         connection_ttl: c.connection_ttl,
         retry_interval: c.retry_interval,
         retry_interval_multiplier: c.retry_interval_multiplier,
-        // As Artemis 2.57 encodes it (ARTEMIS-6306): the retry interval in
-        // the maximum's place.
-        max_retry_interval: c.retry_interval,
+        max_retry_interval: c.max_retry_interval,
         initial_connect_attempts: c.initial_connect_attempts,
         reconnect_attempts: c.reconnect_attempts,
         call_timeout: c.call_timeout,

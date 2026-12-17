@@ -191,16 +191,21 @@ async fn limit_headers(
     response
 }
 
-/// `jolokia-access.xml`'s `<cors>`: allowed origins, and whether a
-/// request's `Origin` is checked on the server side.
+/// `jolokia-access.xml`'s `<cors>` and `<commands>`: allowed origins,
+/// whether a request's `Origin` is checked on the server side, and which
+/// Jolokia command types are allowed (all when `<commands>` is absent).
 #[derive(Debug, Clone, Default)]
 pub struct Cors {
     pub allow_origins: Vec<String>,
     pub strict: bool,
+    /// When `Some`, only the listed Jolokia commands (e.g. `read`, `write`,
+    /// `exec`, `list`, `version`, `search`) are permitted.
+    pub allowed_commands: Option<Vec<String>>,
 }
 
 impl Cors {
-    /// Reads `<restrict><cors>`; no file allows any origin.
+    /// Reads `<restrict>` (`<cors>` and `<commands>`); no file allows any
+    /// origin and any command.
     pub fn parse(xml: &str) -> Self {
         let Ok(doc) = roxmltree::Document::parse(xml) else {
             return Self::default();
@@ -213,10 +218,30 @@ impl Cors {
                         .push(n.text().unwrap_or("").trim().to_owned());
                 }
                 "strict-checking" => cors.strict = true,
+                "commands" => {
+                    let cmds = cors.allowed_commands.get_or_insert_with(Vec::new);
+                    for child in n
+                        .children()
+                        .filter(|c| c.is_element() && c.tag_name().name() == "command")
+                    {
+                        let cmd = child.text().unwrap_or("").trim();
+                        if !cmd.is_empty() {
+                            cmds.push(cmd.to_owned());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         cors
+    }
+
+    /// Whether a Jolokia command type (`read`, `write`, `exec`, ...) is allowed.
+    pub fn command_allowed(&self, command: &str) -> bool {
+        match &self.allowed_commands {
+            None => true,
+            Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(command)),
+        }
     }
 
     /// `CorsChecker.check` of a request's Origin or Referer: with
@@ -380,6 +405,7 @@ pub async fn start(
                         agent_id: agent_id.clone(),
                         acceptors: options.acceptors.clone(),
                         process: process.clone(),
+                        allowed_commands: options.cors.allowed_commands.clone(),
                     },
                     broker: broker.clone(),
                     console_roles: options.console_roles.clone(),
@@ -442,6 +468,7 @@ pub async fn start(
                     agent_id: agent_id.clone(),
                     acceptors: options.acceptors.clone(),
                     process: process.clone(),
+                    allowed_commands: options.cors.allowed_commands.clone(),
                 },
                 broker: broker.clone(),
                 console_roles: options.console_roles.clone(),

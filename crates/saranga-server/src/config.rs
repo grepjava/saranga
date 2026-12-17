@@ -238,6 +238,7 @@ fn resolve(s: &cfg::AddressSettings) -> AddressSettings {
         slow_consumer_policy: s.slow_consumer_policy(),
         enable_metrics: s.enable_metrics(),
         redistribution_delay: s.redistribution_delay(),
+        preserve_delivery_count_on_redistribution: s.preserve_delivery_count_on_redistribution(),
         management_message_attribute_size_limit: s.management_message_attribute_size_limit(),
     }
 }

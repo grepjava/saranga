@@ -6,8 +6,11 @@
 //! - `ExternalCertificateLoginModule`: the subject itself is the user name;
 //!   roles may come from subject alternative name URIs.
 //!
-//! Both match `X509Certificate.getSubjectDN().getName()`, the form with a
-//! space after each comma.
+//! By default (`normalise=false`) both match
+//! `X509Certificate.getSubjectDN().getName()`, the form with a space after each
+//! comma. With `normalise=true`, both use `X500Principal.getName()` (RFC 2253)
+//! and `TextFileCertificateLoginModule` normalises non-regex entries in the
+//! users file the same way.
 
 use std::sync::Arc;
 
@@ -23,21 +26,19 @@ pub const SAN_URI_ROLE_PREFIX_PROP: &str = "sanUriRolePrefix";
 pub(crate) struct TextFileCertificateLoginModule {
     users: Arc<LoadedProperties>,
     roles: Arc<LoadedProperties>,
+    normalise: bool,
     user: Option<String>,
 }
 
 impl TextFileCertificateLoginModule {
     pub(crate) fn new(factory: &ModuleFactory, entry: &ModuleEntry) -> Self {
         let reload = entry.bool_option("reload");
+        let normalise = entry.bool_option("normalise");
         let file = |prop: &str| factory.file(entry, entry.option(prop).unwrap_or(""));
-        if entry.bool_option("normalise") {
-            tracing::warn!(
-                "TextFileCertificateLoginModule: normalise is not supported; subjects are matched as written"
-            );
-        }
         Self {
             users: factory.properties(&file(USER_FILE_PROP_NAME), reload),
             roles: factory.properties(&file(ROLE_FILE_PROP_NAME), reload),
+            normalise,
             user: None,
         }
     }
@@ -45,12 +46,22 @@ impl TextFileCertificateLoginModule {
     /// `getUserNameForCertificates`: an exact subject, else the first
     /// `/regex/` that matches all of it.
     fn user_for(&self, dn: &str) -> Option<String> {
-        let exact = self
-            .users
-            .entries
-            .iter()
-            .rev()
-            .find(|(_, v)| !LoadedProperties::is_regexp(v) && v == dn);
+        let exact = self.users.entries.iter().rev().find(|(_, v)| {
+            if LoadedProperties::is_regexp(v) {
+                return false;
+            }
+            if self.normalise {
+                match crate::dn::normalise_rfc2253(v) {
+                    Ok(norm) => norm == dn,
+                    Err(e) => {
+                        tracing::warn!("Ignoring invalid DN in certificate users file {v:?}: {e}");
+                        false
+                    }
+                }
+            } else {
+                v == dn
+            }
+        });
         if let Some((user, _)) = exact {
             return Some(user.clone());
         }
@@ -81,7 +92,13 @@ impl LoginModule for TextFileCertificateLoginModule {
         };
         let dn = certs
             .first()
-            .map(|c| c.subject_dn_legacy.as_str())
+            .map(|c| {
+                if self.normalise {
+                    c.subject_dn.as_str()
+                } else {
+                    c.subject_dn_legacy.as_str()
+                }
+            })
             .unwrap_or_default();
         match self.user_for(dn) {
             Some(user) => {
@@ -111,6 +128,7 @@ impl LoginModule for TextFileCertificateLoginModule {
 
 pub(crate) struct ExternalCertificateLoginModule {
     san_uri_role_prefix: Option<String>,
+    normalise: bool,
     user: Option<String>,
     roles: Vec<String>,
 }
@@ -119,6 +137,7 @@ impl ExternalCertificateLoginModule {
     pub(crate) fn new(entry: &ModuleEntry) -> Self {
         Self {
             san_uri_role_prefix: entry.option(SAN_URI_ROLE_PREFIX_PROP).map(str::to_owned),
+            normalise: entry.bool_option("normalise"),
             user: None,
             roles: Vec::new(),
         }
@@ -129,7 +148,13 @@ impl LoginModule for ExternalCertificateLoginModule {
     fn login(&mut self, callbacks: &Callbacks<'_>) -> Result<bool, LoginError> {
         callbacks.jaas("CertificateCallback")?;
         let first = callbacks.certificates.and_then(|c| c.first());
-        self.user = first.map(|c| c.subject_dn_legacy.clone());
+        self.user = first.map(|c| {
+            if self.normalise {
+                c.subject_dn.clone()
+            } else {
+                c.subject_dn_legacy.clone()
+            }
+        });
         if let (Some(cert), Some(prefix)) = (first, &self.san_uri_role_prefix) {
             self.roles = cert
                 .san_uris

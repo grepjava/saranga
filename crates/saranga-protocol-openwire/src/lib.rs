@@ -68,6 +68,13 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Default `openwireInitialMaxFrameSize` (64 KiB).
+pub const DEFAULT_INITIAL_MAX_FRAME_SIZE: usize = 64 * 1024;
+/// Default `openwireMaxFrameSize` (10 MiB).
+pub const DEFAULT_MAX_FRAME_SIZE: usize = 10 * 1024 * 1024;
+/// Maximum supported OpenWire frame size (`Integer.MAX_VALUE - 4`).
+pub const MAX_SUPPORTED_OPENWIRE_FRAME_SIZE: usize = (i32::MAX - 4) as usize;
+
 /// The acceptor parameters `OpenWireProtocolManager` takes as bean
 /// properties.
 #[derive(Debug, Clone)]
@@ -84,6 +91,12 @@ pub(crate) struct Settings {
     pub update_cluster_clients: bool,
     /// `rebalanceClusterClients`: and asked to reconnect to spread out.
     pub rebalance_cluster_clients: bool,
+    /// `openwireInitialMaxFrameSize`: max frame size before `ConnectionInfo`.
+    pub initial_max_frame_size: usize,
+    /// `openwireMaxFrameSize`: max frame size after `ConnectionInfo`.
+    pub max_frame_size: usize,
+    /// `openwireMaxInflatedMessageDataSize`: max decompressed body size.
+    pub max_inflated_message_data_size: usize,
 }
 
 /// A `virtualTopicConsumerWildcards` entry: consumers on queues the filter
@@ -233,6 +246,21 @@ impl Manager {
         let p = |k: &str| acceptor.params.get(k).map(|v| decode(v));
         let long = |k: &str, d: i64| p(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         let flag = |k: &str, d: bool| p(k).map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(d);
+        let initial_max_frame_size = long(
+            "openwireInitialMaxFrameSize",
+            DEFAULT_INITIAL_MAX_FRAME_SIZE as i64,
+        )
+        .clamp(0, MAX_SUPPORTED_OPENWIRE_FRAME_SIZE as i64)
+            as usize;
+        let max_frame_size = long("openwireMaxFrameSize", DEFAULT_MAX_FRAME_SIZE as i64)
+            .clamp(0, MAX_SUPPORTED_OPENWIRE_FRAME_SIZE as i64)
+            as usize;
+        let max_inflated_raw = long("openwireMaxInflatedMessageDataSize", -1);
+        let max_inflated_message_data_size = if max_inflated_raw < 0 {
+            max_frame_size.saturating_mul(2)
+        } else {
+            max_inflated_raw as usize
+        };
         let settings = Settings {
             max_inactivity_duration: long("maxInactivityDuration", 30_000),
             max_inactivity_duration_initial_delay: long("maxInactivityDurationInitalDelay", 10_000),
@@ -246,6 +274,9 @@ impl Manager {
             ),
             update_cluster_clients: flag("updateClusterClients", false),
             rebalance_cluster_clients: flag("rebalanceClusterClients", false),
+            initial_max_frame_size,
+            max_frame_size,
+            max_inflated_message_data_size,
         };
         let mut virtual_topics = Vec::new();
         if let Some(v) = p("virtualTopicConsumerWildcards") {
@@ -437,5 +468,53 @@ impl Manager {
         let vt = self.virtual_topics.iter().find(|v| v.matches(&paths))?;
         let topic = paths.get(vt.terminus..).unwrap_or_default().join(".");
         Some((format!("{topic}::{physical_name}"), vt.selector_aware))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saranga_server::BrokerConfig;
+    use saranga_server::postoffice::SelectorFilters;
+
+    async fn settings_for(params: &[(&str, &str)]) -> Settings {
+        let cfg = BrokerConfig::new(Arc::new(SelectorFilters));
+        let broker = Broker::start(cfg).await.unwrap();
+        let mut acceptor = Acceptor::default();
+        for &(k, v) in params {
+            acceptor.params.insert(k.to_owned(), v.to_owned());
+        }
+        Manager::new(&broker, &acceptor).settings
+    }
+
+    #[tokio::test]
+    async fn frame_size_settings_defaults_and_caps() {
+        let s = settings_for(&[]).await;
+        assert_eq!(s.initial_max_frame_size, DEFAULT_INITIAL_MAX_FRAME_SIZE);
+        assert_eq!(s.max_frame_size, DEFAULT_MAX_FRAME_SIZE);
+        assert_eq!(s.max_inflated_message_data_size, DEFAULT_MAX_FRAME_SIZE * 2);
+
+        let s = settings_for(&[
+            ("openwireInitialMaxFrameSize", "4096"),
+            ("openwireMaxFrameSize", "8192"),
+        ])
+        .await;
+        assert_eq!(s.initial_max_frame_size, 4096);
+        assert_eq!(s.max_frame_size, 8192);
+        assert_eq!(s.max_inflated_message_data_size, 16384);
+
+        let s = settings_for(&[
+            ("openwireMaxFrameSize", "9999999999"),
+            ("openwireMaxInflatedMessageDataSize", "-1"),
+        ])
+        .await;
+        assert_eq!(s.max_frame_size, MAX_SUPPORTED_OPENWIRE_FRAME_SIZE);
+        assert_eq!(
+            s.max_inflated_message_data_size,
+            MAX_SUPPORTED_OPENWIRE_FRAME_SIZE.saturating_mul(2)
+        );
+
+        let s = settings_for(&[("openwireMaxInflatedMessageDataSize", "1234")]).await;
+        assert_eq!(s.max_inflated_message_data_size, 1234);
     }
 }

@@ -12,6 +12,7 @@ use saranga_buffer::{
 };
 use saranga_message::CoreMessage;
 
+use crate::packets::cluster_types::{MapValue, PersistedMap};
 use crate::{Context, PacketCodec, types};
 
 fn invalid<T>(msg: String) -> Result<T> {
@@ -379,7 +380,15 @@ pub mod persister_id {
     pub const AMQP_MESSAGE_V2: u8 = 3;
     pub const AMQP_LARGE_MESSAGE: u8 = 4;
     pub const AMQP_MESSAGE_V3: u8 = 5;
+    pub const AMQP_MESSAGE_V4: u8 = 6;
+    pub const AMQP_LARGE_MESSAGE_V2: u8 = 7;
 }
+
+/// `AMQPMessageMetadataPersister.MAX_ELEMENTS`.
+const AMQP_METADATA_MAX_ELEMENTS: usize = 100;
+
+/// `AMQPMessageMetadataPersister.KEY_ADDRESS`.
+const AMQP_METADATA_KEY_ADDRESS: i16 = 6;
 
 /// A message as written by `Message.getPersister().encode` (persister ID
 /// byte first).
@@ -407,8 +416,32 @@ pub enum PersistedMessage {
         extra_properties: ExtraProperties,
         expiration: i64,
     },
+    /// `AMQPMessagePersisterV4`: `AMQPMessageMetadataPersister` map followed
+    /// by `AMQPStandardMessage.persist` (i32-length-prefixed AMQP bytes).
+    AmqpV4 {
+        metadata: PersistedMap,
+        data: Vec<u8>,
+    },
     /// `AMQPLargeMessagePersister`.
     AmqpLarge(AmqpLargeMessageRecord),
+    /// `AMQPLargeMessagePersisterV2`: `AMQPMessageMetadataPersister` map
+    /// followed by `AMQPLargeMessage.saveEncoding` (no trailing expiration or
+    /// re-encoded flag, since those are in `metadata`).
+    AmqpLargeV2 {
+        metadata: PersistedMap,
+        saved_encoding: Vec<u8>,
+    },
+}
+
+impl PersistedMessage {
+    /// Extracts `KEY_ADDRESS` from an `AMQPMessageMetadataPersister` map, if
+    /// present.
+    pub fn amqp_metadata_address(metadata: &PersistedMap) -> Option<SimpleString> {
+        match metadata.get(AMQP_METADATA_KEY_ADDRESS) {
+            Some(MapValue::ByteArray(bytes)) => Some(SimpleString::from_bytes(bytes.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// The fields shared by the `AMQPMessagePersister` versions.
@@ -564,7 +597,15 @@ impl PersistedMessage {
                 extra_properties: ExtraProperties::read(r)?,
                 expiration: r.i64()?,
             },
+            persister_id::AMQP_MESSAGE_V4 => Self::AmqpV4 {
+                metadata: PersistedMap::read_with_max(r, AMQP_METADATA_MAX_ELEMENTS)?,
+                data: r.byte_array()?,
+            },
             persister_id::AMQP_LARGE_MESSAGE => Self::AmqpLarge(AmqpLargeMessageRecord::read(r)?),
+            persister_id::AMQP_LARGE_MESSAGE_V2 => Self::AmqpLargeV2 {
+                metadata: PersistedMap::read_with_max(r, AMQP_METADATA_MAX_ELEMENTS)?,
+                saved_encoding: read_amqp_saved_encoding(r)?,
+            },
             id => return invalid(format!("unknown message persister {id}")),
         })
     }
@@ -605,9 +646,22 @@ impl PersistedMessage {
                 extra_properties.write(w);
                 w.i64(*expiration);
             }
+            Self::AmqpV4 { metadata, data } => {
+                w.u8(persister_id::AMQP_MESSAGE_V4);
+                metadata.write(w);
+                w.byte_array(data);
+            }
             Self::AmqpLarge(record) => {
                 w.u8(persister_id::AMQP_LARGE_MESSAGE);
                 record.write(w);
+            }
+            Self::AmqpLargeV2 {
+                metadata,
+                saved_encoding,
+            } => {
+                w.u8(persister_id::AMQP_LARGE_MESSAGE_V2);
+                metadata.write(w);
+                w.bytes(saved_encoding);
             }
         }
     }
@@ -898,5 +952,77 @@ impl PacketCodec for ReplicationSyncFileMessage {
         w.i32(chunk.data_size)
             .bytes(&chunk.data)
             .bytes(&chunk.trailing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_metadata(large: bool) -> PersistedMap {
+        let addr = SimpleString::from("amqp.q");
+        let mut entries = vec![
+            (1, MapValue::Long(42)),
+            (2, MapValue::Long(0)),
+            (3, MapValue::Long(9_999)),
+            (4, MapValue::Integer(256)),
+            (5, MapValue::Byte(4)),
+            (6, MapValue::ByteArray(addr.as_bytes().to_vec())),
+            (7, MapValue::Boolean(true)),
+        ];
+        if large {
+            entries.push((9, MapValue::Boolean(false)));
+        }
+        PersistedMap { entries }
+    }
+
+    #[test]
+    fn paged_amqp_v4_and_large_v2_roundtrip() {
+        let v4 = PagedMessage {
+            transaction_id: -1,
+            message: PagedMessageBody::Persisted {
+                large_type: large_message_type::NONE,
+                message: PersistedMessage::AmqpV4 {
+                    metadata: sample_metadata(false),
+                    data: vec![0x00, 0x53, 0x77, 0x40],
+                },
+            },
+            queue_ids: vec![10, 20],
+        };
+        let mut w = Writer::new();
+        v4.write(&mut w);
+        let mut r = Reader::new(w.as_slice());
+        assert_eq!(PagedMessage::read(&mut r).unwrap(), v4);
+        assert!(r.is_empty());
+
+        let saved_encoding: Vec<u8> = [2, 3, 1, 2]
+            .into_iter()
+            .flat_map(|ints| {
+                let mut part = vec![0u8; 4 * ints];
+                part.push(0x40);
+                part
+            })
+            .collect();
+        let large_v2 = PagedMessage {
+            transaction_id: 5,
+            message: PagedMessageBody::Persisted {
+                large_type: large_message_type::NOT_CORE,
+                message: PersistedMessage::AmqpLargeV2 {
+                    metadata: sample_metadata(true),
+                    saved_encoding,
+                },
+            },
+            queue_ids: vec![7, 8, 9],
+        };
+        let mut w = Writer::new();
+        large_v2.write(&mut w);
+        let mut r = Reader::new(w.as_slice());
+        assert_eq!(PagedMessage::read(&mut r).unwrap(), large_v2);
+        assert!(r.is_empty());
+
+        assert_eq!(
+            PersistedMessage::amqp_metadata_address(&sample_metadata(false)),
+            Some(SimpleString::from("amqp.q"))
+        );
     }
 }

@@ -556,11 +556,17 @@ impl Packet {
 
 /// Why a packet could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodeError(pub String);
+pub enum DecodeError {
+    Malformed(String),
+    PacketTooLarge { connect_version: Option<Version> },
+}
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Malformed(s) => f.write_str(s),
+            Self::PacketTooLarge { .. } => f.write_str("too large message"),
+        }
     }
 }
 
@@ -568,6 +574,7 @@ impl fmt::Display for DecodeError {
 enum Stop {
     More,
     Bad(String),
+    TooLarge(Option<Version>),
 }
 
 impl From<String> for Stop {
@@ -750,6 +757,8 @@ impl Cursor<'_> {
 pub struct Decoder {
     /// `None` until a CONNECT names a version; 3.1.1 rules apply until then.
     pub version: Option<Version>,
+    /// Maximum total packet size in bytes (`1 + varint_len + remaining_length`).
+    max_packet_size: usize,
     /// A bad packet was seen: every later byte is dropped (`BAD_MESSAGE`).
     bad: bool,
 }
@@ -762,8 +771,13 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Self {
+        Self::with_max_packet_size(crate::util::MAX_PACKET_SIZE as usize)
+    }
+
+    pub fn with_max_packet_size(max_packet_size: usize) -> Self {
         Self {
             version: None,
+            max_packet_size,
             bad: false,
         }
     }
@@ -772,6 +786,7 @@ impl Decoder {
     pub fn for_version(version: Version) -> Self {
         Self {
             version: Some(version),
+            max_packet_size: crate::util::MAX_PACKET_SIZE as usize,
             bad: false,
         }
     }
@@ -798,7 +813,12 @@ impl Decoder {
             Err(Stop::Bad(e)) => {
                 self.bad = true;
                 buf.clear();
-                Some(Err(DecodeError(e)))
+                Some(Err(DecodeError::Malformed(e)))
+            }
+            Err(Stop::TooLarge(connect_version)) => {
+                self.bad = true;
+                buf.clear();
+                Some(Err(DecodeError::PacketTooLarge { connect_version }))
             }
         }
     }
@@ -871,6 +891,36 @@ impl Decoder {
                     "remaining length exceeds 4 digits ({name})"
                 )));
             }
+        }
+        if 1 + (loops as usize) + (remaining as usize) > self.max_packet_size {
+            let connect_version = if kind == 1 {
+                // For an oversized CONNECT, wait only for the protocol name
+                // ("MQTT" / "MQIsdp", at most 8 bytes) and protocol level byte
+                // so an MQTT 5 client gets CONNACK(0x95) even when the initial
+                // read only holds the protocol-detection prefix.
+                let mut peek = Cursor {
+                    buf: c.buf,
+                    pos: c.pos,
+                };
+                if remaining < 7 {
+                    None
+                } else {
+                    let proto_len = peek.msb_lsb()?;
+                    if (proto_len != 4 && proto_len != 6) || remaining < proto_len + 3 {
+                        None
+                    } else {
+                        let slice = peek.bytes(proto_len as usize + 1)?;
+                        let (proto_bytes, level) =
+                            (&slice[..proto_len as usize], slice[proto_len as usize]);
+                        std::str::from_utf8(proto_bytes)
+                            .ok()
+                            .and_then(|proto| Version::from_name_and_level(proto, level).ok())
+                    }
+                }
+            } else {
+                None
+            };
+            return Err(Stop::TooLarge(connect_version));
         }
         if kind == 15 && self.current() != Version::V5 {
             return Err(Stop::Bad("AUTH message requires at least MQTT 5".into()));
@@ -1403,11 +1453,16 @@ mod tests {
     #[test]
     fn bad_packets() {
         let (_, p) = decode_all(&[0x00, 0x00]);
-        assert_eq!(p, vec![Err(DecodeError("unknown message type: 0".into()))]);
+        assert_eq!(
+            p,
+            vec![Err(DecodeError::Malformed(
+                "unknown message type: 0".into()
+            ))]
+        );
         let (_, p) = decode_all(&[0x80, 0x02, 0x00, 0x01]);
         assert_eq!(
             p,
-            vec![Err(DecodeError(
+            vec![Err(DecodeError::Malformed(
                 "Illegal QOS Level in fixed header of SUBSCRIBE message, must be 1, found 0".into()
             ))]
         );
@@ -1415,14 +1470,17 @@ mod tests {
         bytes.extend([0x40, 0x02, 0x00, 0x00, 0xC0, 0x00]);
         let (_, p) = decode_all(&bytes);
         assert_eq!(p.len(), 2);
-        assert_eq!(p[1], Err(DecodeError("invalid messageId: 0".into())));
+        assert_eq!(
+            p[1],
+            Err(DecodeError::Malformed("invalid messageId: 0".into()))
+        );
         // Wildcards in a published topic.
         let mut body = Vec::new();
         write_string(&mut body, "a/#");
         let (_, p) = decode_all(&frame(0x30, body));
         assert_eq!(
             p,
-            vec![Err(DecodeError(
+            vec![Err(DecodeError::Malformed(
                 "invalid publish topic name: a/# (contains wildcards)".into()
             ))]
         );
@@ -1433,7 +1491,93 @@ mod tests {
         ));
         assert_eq!(
             p,
-            vec![Err(DecodeError("MQTT is an unknown protocol name".into()))]
+            vec![Err(DecodeError::Malformed(
+                "MQTT is an unknown protocol name".into()
+            ))]
+        );
+    }
+
+    #[test]
+    fn packet_too_large_rejected_at_fixed_header() {
+        // PUBLISH fixed header claiming 100 MiB remaining length, with only a
+        // few bytes buffered: rejected immediately without waiting for payload.
+        let mut wire = vec![0x30];
+        write_var_int(&mut wire, 100 * 1024 * 1024);
+        wire.extend_from_slice(b"\x00\x01tpartial");
+        let mut d = Decoder::with_max_packet_size(1024);
+        assert_eq!(
+            d.decode(&mut wire),
+            Some(Err(DecodeError::PacketTooLarge {
+                connect_version: None
+            }))
+        );
+        assert!(wire.is_empty());
+
+        // Oversized MQTT 5 CONNECT carries Version::V5 even when truncated.
+        let mut wire = vec![0x10];
+        write_var_int(&mut wire, 2048);
+        wire.extend_from_slice(&[0, 4, b'M', b'Q', b'T', b'T', 5, 0x02, 0, 60]);
+        let mut d = Decoder::with_max_packet_size(1024);
+        assert_eq!(
+            d.decode(&mut wire),
+            Some(Err(DecodeError::PacketTooLarge {
+                connect_version: Some(Version::V5)
+            }))
+        );
+
+        // Oversized MQTT 3.1.1 CONNECT carries Version::V3_1_1.
+        let mut wire = vec![0x10];
+        write_var_int(&mut wire, 2048);
+        wire.extend_from_slice(&[0, 4, b'M', b'Q', b'T', b'T', 4, 0x02, 0, 60]);
+        let mut d = Decoder::with_max_packet_size(1024);
+        assert_eq!(
+            d.decode(&mut wire),
+            Some(Err(DecodeError::PacketTooLarge {
+                connect_version: Some(Version::V3_1_1)
+            }))
+        );
+
+        // Fragmented oversized CONNECT waits only for the protocol name+level
+        // (e.g. across an 8-byte protocol-sniffing prefix), not the payload.
+        let mut wire = vec![0x10];
+        write_var_int(&mut wire, 2048);
+        wire.extend_from_slice(&[0, 4, b'M', b'Q', b'T']);
+        let mut d = Decoder::with_max_packet_size(1024);
+        assert!(d.decode(&mut wire).is_none());
+        wire.extend_from_slice(&[b'T', 5]);
+        assert_eq!(
+            d.decode(&mut wire),
+            Some(Err(DecodeError::PacketTooLarge {
+                connect_version: Some(Version::V5)
+            }))
+        );
+
+        // Oversized CONNECT with an unknown protocol name length rejects at once.
+        let mut wire = vec![0x10];
+        write_var_int(&mut wire, 2048);
+        wire.extend_from_slice(&[0, 99]);
+        let mut d = Decoder::with_max_packet_size(1024);
+        assert_eq!(
+            d.decode(&mut wire),
+            Some(Err(DecodeError::PacketTooLarge {
+                connect_version: None
+            }))
+        );
+
+        // Packet of exact max_packet_size succeeds.
+        let exact = connect_v311("c1");
+        let exact_len = exact.len();
+        let mut buf = exact.clone();
+        let mut d = Decoder::with_max_packet_size(exact_len);
+        assert!(matches!(d.decode(&mut buf), Some(Ok(Packet::Connect(_)))));
+        // One byte smaller fails.
+        let mut buf = exact;
+        let mut d = Decoder::with_max_packet_size(exact_len - 1);
+        assert_eq!(
+            d.decode(&mut buf),
+            Some(Err(DecodeError::PacketTooLarge {
+                connect_version: Some(Version::V3_1_1)
+            }))
         );
     }
 

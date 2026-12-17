@@ -248,6 +248,10 @@ pub(crate) fn set_property(
         "clusterNotificationAttempts" => c.notification_attempts = number(v),
         "clientId" => c.client_id = string(v),
         "topologyScannerAttempts" => c.topology_scanner_attempts = number(v),
+        "scaleDownReaperPeriod" => c.scale_down_reaper_period = number(v),
+        "scaleDownReaperGraceTicks" => c.scale_down_reaper_grace_ticks = number(v),
+        "scaleDownReaperMaxAttempts" => c.scale_down_reaper_max_attempts = number(v),
+        "treatDisconnectAsPermanent" => c.treat_disconnect_as_permanent = boolean(v),
         _ => return Ok(false),
     }
     Ok(true)

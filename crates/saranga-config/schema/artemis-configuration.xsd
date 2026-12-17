@@ -276,7 +276,7 @@
             </xsd:annotation>
          </xsd:element>
 
-         <xsd:element name="jmx-domain" type="xsd:string" default="org.apache.activemq" maxOccurs="1" minOccurs="0">
+         <xsd:element name="jmx-domain" type="xsd:string" default="org.apache.activemq.artemis" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
                   the JMX domain used to registered Apache Artemis MBeans in the MBeanServer
@@ -1044,11 +1044,11 @@
             </xsd:annotation>
          </xsd:element>
 
-         <xsd:element name="view-permission-method-match-pattern" type="xsd:string" default="" maxOccurs="1" minOccurs="0">
+         <xsd:element name="view-permission-method-match-pattern" type="xsd:string" default="^(get|is|count|list|browse|query|canInvoke).*$" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
                   The regular expression pattern to match management or JMX operations that require the 'view' permission
-                  in your security-settings. Operations that don't match will default to the 'update' permission.
+                  in your security-settings. Operations that don't match will default to the 'edit' permission.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -1057,7 +1057,7 @@
             <xsd:annotation>
                <xsd:documentation>
                   Whether to apply RBAC based on security-settings for management operations when accessed through messages sent to the management address.
-                  When set, the 'view' and 'update' permissions are applied to individual management operations based on the message contents. The `manage` permissions is still required to send the messages.
+                  When set, the 'view' and 'edit' permissions are applied to individual management operations based on the message contents. The `manage` permissions is still required to send the messages.
                   The security-settings match addresses will use the management-rbac-prefix prefix.
                </xsd:documentation>
             </xsd:annotation>
@@ -1663,7 +1663,7 @@
    <xsd:element name="federations">
       <xsd:annotation>
          <xsd:documentation>
-            a list of federations to create
+            DEPRECATED: Core federation is deprecated and users are encouraged to migrate to using AMQP federation
          </xsd:documentation>
       </xsd:annotation>
       <xsd:complexType>
@@ -2236,9 +2236,27 @@
    <xsd:complexType name="amqp-connectionUriType">
       <xsd:sequence>
          <xsd:choice maxOccurs="unbounded">
-            <xsd:element name="sender" type="amqp-address-match-type"/>
-            <xsd:element name="receiver" type="amqp-address-match-type"/>
-            <xsd:element name="peer" type="amqp-address-match-type"/>
+            <xsd:element name="sender" type="amqp-address-match-type">
+               <xsd:annotation>
+                 <xsd:documentation xml:lang="en">
+                   DEPRECATED: Defines an AMQP sender broker connection type, will be removed in a future release
+                 </xsd:documentation>
+               </xsd:annotation>
+            </xsd:element>
+            <xsd:element name="receiver" type="amqp-address-match-type">
+               <xsd:annotation>
+                 <xsd:documentation xml:lang="en">
+                   DEPRECATED: Defines an AMQP receiver broker connection type, will be removed in a future release
+                 </xsd:documentation>
+               </xsd:annotation>
+            </xsd:element>
+            <xsd:element name="peer" type="amqp-address-match-type">
+               <xsd:annotation>
+                 <xsd:documentation xml:lang="en">
+                   DEPRECATED: Defines an AMQP peer broker connection type, will be removed in a future release
+                 </xsd:documentation>
+               </xsd:annotation>
+            </xsd:element>
             <xsd:element name="mirror" type="amqp-mirror-type"/>
             <xsd:element name="federation" type="amqp-federation-type"/>
             <xsd:element name="bridge" type="amqp-bridge-type"/>
@@ -2438,6 +2456,10 @@
             </xsd:element>
          </xsd:choice>
       </xsd:sequence>
+      <xsd:attribute name="auto-create" type="xsd:boolean" use="optional" />
+      <xsd:attribute name="auto-delete" type="xsd:boolean" use="optional" />
+      <xsd:attribute name="auto-delete-delay" type="xsd:long" use="optional" />
+      <xsd:attribute name="auto-delete-message-count" type="xsd:long" use="optional" />
       <xsd:attribute name="priority-adjustment" type="xsd:int" use="optional" />
       <xsd:attribute name="include-federated" type="xsd:boolean" use="optional" />
       <xsd:attribute name="name" type="xsd:ID" use="required" />
@@ -2472,6 +2494,7 @@
             </xsd:element>
          </xsd:choice>
       </xsd:sequence>
+      <xsd:attribute name="auto-create" type="xsd:boolean" use="optional" />
       <xsd:attribute name="auto-delete" type="xsd:boolean" use="optional" />
       <xsd:attribute name="auto-delete-delay" type="xsd:long" use="optional" />
       <xsd:attribute name="auto-delete-message-count" type="xsd:long" use="optional" />
@@ -2902,6 +2925,45 @@
             </xsd:annotation>
          </xsd:element>
 
+         <xsd:element name="scale-down-reaper-period" type="xsd:long" default="1000" maxOccurs="1" minOccurs="0">
+            <xsd:annotation>
+               <xsd:documentation>
+                  period (in milliseconds) between runs of the store-and-forward reaper that reclaims
+                  orphaned store-and-forward queues left behind by a scaled-down node. A
+                  value &lt;= 0 disables the reaper (queues are retained rather than reclaimed).
+               </xsd:documentation>
+            </xsd:annotation>
+         </xsd:element>
+
+         <xsd:element name="scale-down-reaper-grace-ticks" type="xsd:int" default="10" maxOccurs="1" minOccurs="0">
+            <xsd:annotation>
+               <xsd:documentation>
+                  number of consecutive reaper ticks an orphaned store-and-forward queue must stay idle
+                  before it is reclaimed
+               </xsd:documentation>
+            </xsd:annotation>
+         </xsd:element>
+
+         <xsd:element name="scale-down-reaper-max-attempts" type="xsd:int" default="30" maxOccurs="1" minOccurs="0">
+            <xsd:annotation>
+               <xsd:documentation>
+                  maximum number of reaping attempts for an orphaned store-and-forward queue before the
+                  reaper gives up and retains the queue (it is not deleted). A value &lt;= 0 means unlimited attempts.
+               </xsd:documentation>
+            </xsd:annotation>
+         </xsd:element>
+
+         <xsd:element name="treat-disconnect-as-permanent" type="xsd:boolean" default="true" maxOccurs="1" minOccurs="0">
+            <xsd:annotation>
+               <xsd:documentation>
+                  whether a DISCONNECT received from the target node (e.g. because it was shut down gracefully) means
+                  the node has left the cluster permanently. When true (the default) no reconnect is attempted. When
+                  false the DISCONNECT is handled like any other connection failure, i.e. the connection keeps being
+                  retried.
+               </xsd:documentation>
+            </xsd:annotation>
+         </xsd:element>
+
          <xsd:element ref="discovery-type" maxOccurs="1" minOccurs="0"/>
 
       </xsd:all>
@@ -3309,14 +3371,14 @@
             <xsd:element name="replication" type="haReplicationType" maxOccurs="1" minOccurs="0">
                <xsd:annotation>
                   <xsd:documentation>
-                     Configuration for a replicated server, either primary, backup or colocated.
+                     Configuration for a replicated server, either primary, backup.
                   </xsd:documentation>
                </xsd:annotation>
             </xsd:element>
             <xsd:element name="shared-store" type="haSharedStoreType" maxOccurs="1" minOccurs="0">
                <xsd:annotation>
                   <xsd:documentation>
-                     Configuration for a shared store server, either primary, backup or colocated.
+                     Configuration for a shared store server, either primary, backup.
                   </xsd:documentation>
                </xsd:annotation>
             </xsd:element>
@@ -3470,7 +3532,7 @@
          <xsd:element name="colocated" type="haColocationReplicationType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  a replicated primary server that will allow requests to create colocated replicated backup servers.
+                  DEPRECATED FOR REMOVAL: a replicated primary server that will allow requests to create colocated replicated backup servers.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3483,42 +3545,42 @@
          <xsd:element name="request-backup" type="xsd:boolean" maxOccurs="1" minOccurs="0" default="false">
             <xsd:annotation>
                <xsd:documentation>
-                  If true then the server will request a backup on another node
+                  DEPRECATED FOR REMOVAL: If true then the server will request a backup on another node
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-request-retries" type="xsd:int" maxOccurs="1" minOccurs="0" default="-1">
             <xsd:annotation>
                <xsd:documentation>
-                  How many times the primary server will try to request a backup, -1 means forever.
+                  DEPRECATED FOR REMOVAL: How many times the primary server will try to request a backup, -1 means forever.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-request-retry-interval" type="xsd:long" maxOccurs="1" minOccurs="0" default="5000">
             <xsd:annotation>
                <xsd:documentation>
-                  How long to wait for retries between attempts to request a backup server.
+                  DEPRECATED FOR REMOVAL: How long to wait for retries between attempts to request a backup server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="max-backups" type="xsd:int" maxOccurs="1" minOccurs="0" default="1">
             <xsd:annotation>
                <xsd:documentation>
-                  Whether this server will accept backup requests.
+                  DEPRECATED FOR REMOVAL: Whether this server will accept backup requests.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-port-offset" type="xsd:int" maxOccurs="1" minOccurs="0" default="100">
             <xsd:annotation>
                <xsd:documentation>
-                  The offset to use for the Connectors and Acceptors when creating a new backup server.
+                  DEPRECATED FOR REMOVAL: The offset to use for the Connectors and Acceptors when creating a new backup server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="excludes" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  the connectors that shouldn't have their ports offset, typically remote connectors or the
+                  DEPRECATED FOR REMOVAL: the connectors that shouldn't have their ports offset, typically remote connectors or the
                   connector used in the cluster connection if scaling down
                </xsd:documentation>
             </xsd:annotation>
@@ -3539,7 +3601,7 @@
          <xsd:element name="primary" type="replicationPrimaryPolicyType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  The configuration for the primary replicated server.
+                  DEPRECATED FOR REMOVAL: The configuration for the primary replicated server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3553,7 +3615,7 @@
          <xsd:element name="backup" type="replicationBackupPolicyType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  The configuration for any backups created.
+                  DEPRECATED FOR REMOVAL: The configuration for any backups created.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3566,35 +3628,35 @@
          <xsd:element name="request-backup" type="xsd:boolean" maxOccurs="1" minOccurs="0" default="false">
             <xsd:annotation>
                <xsd:documentation>
-                  If true then the server will request a backup on another node
+                  DEPRECATED FOR REMOVAL: If true then the server will request a backup on another node
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-request-retries" type="xsd:int" maxOccurs="1" minOccurs="0" default="-1">
             <xsd:annotation>
                <xsd:documentation>
-                  How many times the server will try to request a backup, -1 means forever.
+                  DEPRECATED FOR REMOVAL: How many times the server will try to request a backup, -1 means forever.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-request-retry-interval" type="xsd:long" maxOccurs="1" minOccurs="0" default="5000">
             <xsd:annotation>
                <xsd:documentation>
-                  How long to wait for retries between attempts to request a backup server.
+                  DEPRECATED FOR REMOVAL: How long to wait for retries between attempts to request a backup server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="max-backups" type="xsd:int" maxOccurs="1" minOccurs="0" default="1">
             <xsd:annotation>
                <xsd:documentation>
-                  Whether this server will accept backup requests.
+                  DEPRECATED FOR REMOVAL: Whether this server will accept backup requests.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-port-offset" type="xsd:int" maxOccurs="1" minOccurs="0" default="100">
             <xsd:annotation>
                <xsd:documentation>
-                  The offset to use for the Connectors and Acceptors when creating a new backup server.
+                  DEPRECATED FOR REMOVAL: The offset to use for the Connectors and Acceptors when creating a new backup server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3608,7 +3670,7 @@
          <xsd:element name="primary" type="sharedStorePrimaryPolicyType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  The configuration for the primary shared store server.
+                  DEPRECATED FOR REMOVAL: The configuration for the primary shared store server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3622,7 +3684,7 @@
          <xsd:element name="backup" type="sharedStoreBackupPolicyType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  The configuration for any shared store backups created.
+                  DEPRECATED FOR REMOVAL: The configuration for any shared store backups created.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3663,7 +3725,7 @@
          <xsd:element name="colocated" type="haColocationSharedStoreType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  A shared store colocated configuration
+                  DEPRECATED FOR REMOVAL: A shared store colocated configuration
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -3941,7 +4003,7 @@
          <xsd:element name="group-name" type="xsd:string" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  used for replication, if set, (remote) backup servers will only pair with primary servers with matching
+                  DEPRECATED FOR REMOVAL: used for replication, if set, (remote) backup servers will only pair with primary servers with matching
                   group-name
                </xsd:documentation>
             </xsd:annotation>
@@ -3949,7 +4011,7 @@
          <xsd:element name="cluster-name" type="xsd:string" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  Name of the cluster configuration to use for replication. This setting is only necessary in case you
+                  DEPRECATED FOR REMOVAL: Name of the cluster configuration to use for replication. This setting is only necessary in case you
                   configure multiple cluster connections. It is used by a replicating backups and by primary servers that
                   may attempt fail-back.
                </xsd:documentation>
@@ -3958,7 +4020,7 @@
          <xsd:element name="max-saved-replicated-journals-size" type="xsd:int" default="2" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  This option specifies how many replication backup directories will be kept when server starts as replica.
+                  DEPRECATED FOR REMOVAL: This option specifies how many replication backup directories will be kept when server starts as replica.
                   Every time when server starts as replica all former data moves to 'oldreplica.{id}' directory, where id is growing backup index,
                   this parameter sets the maximum number of such directories kept on disk.
                </xsd:documentation>
@@ -3967,14 +4029,14 @@
          <xsd:element name="scale-down" type="scaleDownType" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  if provided then this backup will scale down rather than becoming active after fail over.
+                  DEPRECATED FOR REMOVAL: if provided then this backup will scale down rather than becoming active after fail over.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="restart-backup" type="xsd:boolean" default="false" maxOccurs="1" minOccurs="0">
             <xsd:annotation>
                <xsd:documentation>
-                  Will this server, if a backup, restart once it has been stopped because of failback or scaling down.
+                  DEPRECATED FOR REMOVAL: Will this server, if a backup, restart once it has been stopped because of failback or scaling down.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -4058,35 +4120,35 @@
          <xsd:element name="request-backup" type="xsd:boolean" maxOccurs="1" minOccurs="0" default="false">
             <xsd:annotation>
                <xsd:documentation>
-                  If true then the server will request a backup on another node
+                  DEPRECATED FOR REMOVAL: If true then the server will request a backup on another node
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-request-retries" type="xsd:int" maxOccurs="1" minOccurs="0" default="-1">
             <xsd:annotation>
                <xsd:documentation>
-                  How many times the server will try to request a backup, -1 means forever.
+                  DEPRECATED FOR REMOVAL: How many times the server will try to request a backup, -1 means forever.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-request-retry-interval" type="xsd:long" maxOccurs="1" minOccurs="0" default="5000">
             <xsd:annotation>
                <xsd:documentation>
-                  How long to wait for retries between attempts to request a backup server.
+                  DEPRECATED FOR REMOVAL: How long to wait for retries between attempts to request a backup server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="max-backups" type="xsd:int" maxOccurs="1" minOccurs="0" default="1">
             <xsd:annotation>
                <xsd:documentation>
-                  Whether this server will accept backup requests.
+                  DEPRECATED FOR REMOVAL: Whether this server will accept backup requests.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
          <xsd:element name="backup-port-offset" type="xsd:int" maxOccurs="1" minOccurs="0" default="100">
             <xsd:annotation>
                <xsd:documentation>
-                  The offset to use for the Connectors and Acceptors when creating a new backup server.
+                  DEPRECATED FOR REMOVAL: The offset to use for the Connectors and Acceptors when creating a new backup server.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>
@@ -4622,6 +4684,15 @@
                <xsd:documentation>
                   how long (in ms) to wait after the last consumer is closed on a queue before redistributing
                   messages.
+               </xsd:documentation>
+            </xsd:annotation>
+         </xsd:element>
+
+         <xsd:element name="preserve-delivery-count-on-redistribution" type="xsd:boolean" default="false" maxOccurs="1" minOccurs="0">
+            <xsd:annotation>
+               <xsd:documentation>
+                  whether the delivery count of a message is preserved when the message is redistributed to another
+                  broker of the cluster.
                </xsd:documentation>
             </xsd:annotation>
          </xsd:element>

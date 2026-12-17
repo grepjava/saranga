@@ -26,6 +26,9 @@ fn normalize(text: &str) -> Vec<String> {
     let lines: Vec<String> = text
         .lines()
         .skip_while(|l| !l.starts_with("****"))
+        // Artemis 2.58 appends `\n-><_AMQ_ROUTE_TO*> = [...]` decorations even
+        // in --ascii mode; skip those lines when comparing against 2.57 goldens.
+        .filter(|l| !l.starts_with("->_AMQ_ROUTE_TO"))
         .map(|l| {
             if l.starts_with("Journal path: ") {
                 return "Journal path: <path>".to_owned();
@@ -40,6 +43,42 @@ fn normalize(text: &str) -> Vec<String> {
             {
                 l.truncate(i);
                 l.push_str(", setting=<masked>");
+            }
+            // Artemis 2.58 decorates QueueEncoding [queueID=N](queueName) even
+            // in --ascii mode; strip the decoration when comparing against
+            // 2.57 golden files.
+            if let Some(i) = l.find("QueueEncoding [queueID=")
+                && let Some(close) = l[i..].find(']')
+            {
+                let after = i + close + 1;
+                if l[after..].starts_with('(')
+                    && let Some(end) = l[after..].find(')')
+                {
+                    l.replace_range(after..after + end + 1, "");
+                }
+            }
+            // Artemis 2.58 formats paged queue lists as `name[id] (OK)` with
+            // ", " separators and no trailing space after (OK)/(N/A); normalize
+            // both sides so 2.57 golden files match.
+            if let Some(i) = l.find(",Queues = ") {
+                let tail = l[i + 10..].trim_end().to_owned();
+                let normalized: Vec<String> = tail
+                    .split(',')
+                    .map(|part| {
+                        let part = part.trim();
+                        if let Some(open) = part.find('[')
+                            && let Some(close) = part[open + 1..].find(']')
+                        {
+                            let id = &part[open + 1..open + 1 + close];
+                            let rest = &part[open + 1 + close + 1..];
+                            format!("{id}{rest}")
+                        } else {
+                            part.to_owned()
+                        }
+                    })
+                    .collect();
+                l.truncate(i + 10);
+                l.push_str(&normalized.join(", "));
             }
             l
         })
@@ -100,6 +139,7 @@ fn compare(name: &str, data: &Path, expected: &str) {
         &data.join("journal"),
         &data.join("paging"),
         &PrintDataOptions {
+            ascii: true,
             print_pages: Some(saranga_paging::print::print_pages),
             ..PrintDataOptions::default()
         },
@@ -159,4 +199,109 @@ fn masking() {
         mask_after("XidImpl (-5 bq", "XidImpl ("),
         "XidImpl (<hash> bq"
     );
+}
+
+#[test]
+fn data_print_default_unicode_tables_and_decorations() {
+    let dir = tempfile::tempdir().unwrap();
+    every_record::write(dir.path());
+    let mut out = Vec::new();
+    print_data(
+        &mut out,
+        &dir.path().join("bindings"),
+        &dir.path().join("journal"),
+        &dir.path().join("paging"),
+        &PrintDataOptions {
+            ascii: false,
+            print_pages: Some(saranga_paging::print::print_pages),
+            ..PrintDataOptions::default()
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    // Unicode box drawing borders and headers
+    assert!(
+        text.contains("┌──────────┬────┬──────────────────────────────┬────┬────────┬"),
+        "{text}"
+    );
+    assert!(
+        text.contains("│Operation │ID  │Record Type                   │TX  │Compact │Decoded"),
+        "{text}"
+    );
+    assert!(
+        text.contains("├──────────┼────┼──────────────────────────────┼────┼────────┼"),
+        "{text}"
+    );
+    assert!(
+        text.contains("└──────────┴────┴──────────────────────────────┴────┴────────┴"),
+        "{text}"
+    );
+    // Record type names
+    assert!(text.contains("21 (QUEUE_BINDING)"), "{text}");
+    assert!(text.contains("32 (ADD_REF)"), "{text}");
+    // Queue name decoration on ADD_REF and _AMQ_ROUTE_TO decoration on messages
+    assert!(
+        text.contains("AddRef;QueueEncoding [queueID=102](q)"),
+        "{text}"
+    );
+    assert!(text.contains("->_AMQ_ROUTE_TO = [9, 256]"), "{text}");
+    // Surviving table, counts table, and references table
+    assert!(
+        text.contains("│Metric                   │Count       │"),
+        "{text}"
+    );
+    assert!(text.contains("│Messages                 │"), "{text}");
+    assert!(text.contains("### Message References ###"), "{text}");
+    assert!(text.contains("│Queue       │Count       │"), "{text}");
+}
+
+#[test]
+fn data_print_default_unicode_paging_tables() {
+    let archive = golden_root().join("persist-paging/data.tar.gz");
+    if !archive.exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
+    tar::Archive::new(gz).unpack(dir.path()).unwrap();
+    let data = dir.path().join("data");
+    let mut out = Vec::new();
+    print_data(
+        &mut out,
+        &data.join("bindings"),
+        &data.join("journal"),
+        &data.join("paging"),
+        &PrintDataOptions {
+            ascii: false,
+            print_pages: Some(saranga_paging::print::print_pages),
+            ..PrintDataOptions::default()
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("│Page      │Msg │TX  │Message"), "{text}");
+    assert!(text.contains("golden.paging.large[1344] (OK)"), "{text}");
+}
+
+#[test]
+fn describe_decorations_route_to_and_queue_name() {
+    use saranga_buffer::{PropertyValue, TypedProperties};
+    use saranga_storage::describe::{
+        BrokerInfo, decorate_queue_name, decorate_route_to_properties,
+    };
+    let mut info = BrokerInfo::default();
+    info.queues.insert(15, "myQueue".to_owned());
+    assert_eq!(decorate_queue_name(15, &info), "(myQueue)");
+    assert_eq!(decorate_queue_name(999, &info), "");
+
+    let mut props = TypedProperties::new();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&10i64.to_be_bytes());
+    bytes.extend_from_slice(&20i64.to_be_bytes());
+    props.insert("_AMQ_ROUTE_TO".into(), PropertyValue::Bytes(bytes));
+    assert_eq!(
+        decorate_route_to_properties(&props),
+        "\n->_AMQ_ROUTE_TO = [10, 20]"
+    );
+    assert_eq!(decorate_route_to_properties(&TypedProperties::new()), "");
 }

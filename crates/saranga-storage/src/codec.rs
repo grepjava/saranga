@@ -928,14 +928,15 @@ impl RecordCodec for AckRetryRecord {
 
 /// `MQTT_PACKET_ID_CORRELATION`: a `JournalHashMap.MapRecord` written by
 /// `PacketIdCorrelationKey.Persister`. The collection ID is the MQTT client
-/// ID; the value is the MQTT packet ID.
+/// ID; the key is `(core_message_id, queue_name)`; the value is the MQTT
+/// packet ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MqttPacketIdCorrelation {
     pub id: i64,
     pub version: u8,
     pub client_id: JString,
     pub core_message_id: i64,
-    pub address: SimpleString,
+    pub queue_name: SimpleString,
     pub packet_id: i32,
 }
 
@@ -946,7 +947,7 @@ impl RecordCodec for MqttPacketIdCorrelation {
             version: r.u8()?,
             client_id: r.string()?,
             core_message_id: r.i64()?,
-            address: r.simple_string()?,
+            queue_name: r.simple_string()?,
             packet_id: r.i32()?,
         })
     }
@@ -955,7 +956,7 @@ impl RecordCodec for MqttPacketIdCorrelation {
             .u8(self.version)
             .string(&self.client_id)
             .i64(self.core_message_id)
-            .simple_string(&self.address)
+            .simple_string(&self.queue_name)
             .i32(self.packet_id);
     }
 }
@@ -1260,7 +1261,7 @@ mod tests {
             version: 0,
             client_id: "client".into(),
             core_message_id: 2,
-            address: "a".into(),
+            queue_name: "a".into(),
             packet_id: 7,
         });
         roundtrip(RawBody(vec![9; 4]));

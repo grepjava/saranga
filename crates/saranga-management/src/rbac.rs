@@ -19,9 +19,6 @@ use crate::mbean::ObjectName;
 pub const RBAC_BUILDER: &str =
     "org.apache.activemq.artemis.core.server.management.ArtemisRbacMBeanServerBuilder";
 
-/// The domains the RBAC guard does not check (`uncheckedDomains`).
-const UNCHECKED_DOMAINS: [&str; 1] = ["hawtio"];
-
 #[derive(Debug, Clone)]
 pub enum Guard {
     Acl(AccessList),
@@ -106,10 +103,6 @@ impl Rbac {
         }
     }
 
-    fn unchecked(name: &ObjectName) -> bool {
-        UNCHECKED_DOMAINS.contains(&name.domain.as_str())
-    }
-
     /// `handleInvoke`: the permission the method needs on its address,
     /// or the security store's refusal (`AMQ229032`).
     pub fn check(
@@ -119,9 +112,6 @@ impl Rbac {
         name: &ObjectName,
         method: &str,
     ) -> Result<(), String> {
-        if Self::unchecked(name) {
-            return Ok(());
-        }
         self.check_address(
             broker,
             subject,
@@ -177,13 +167,12 @@ impl Rbac {
             Some(i) if i > 0 => &method[..i],
             _ => method,
         };
-        Self::unchecked(name)
-            || has_permission(
-                broker.security_store(),
-                &self.address(name, Some(method)),
-                Self::permission(broker, method),
-                subject,
-            )
+        has_permission(
+            broker.security_store(),
+            &self.address(name, Some(method)),
+            Self::permission(broker, method),
+            subject,
+        )
     }
 
     /// Whether a query's result keeps the MBean: the VIEW permission on
@@ -194,13 +183,12 @@ impl Rbac {
         subject: Option<Arc<Subject>>,
         name: &ObjectName,
     ) -> bool {
-        Self::unchecked(name)
-            || has_permission(
-                broker.security_store(),
-                &self.address(name, None),
-                CheckType::View,
-                subject,
-            )
+        has_permission(
+            broker.security_store(),
+            &self.address(name, None),
+            CheckType::View,
+            subject,
+        )
     }
 }
 
@@ -323,6 +311,27 @@ mod tests {
         assert!(can("listAddresses"));
         assert!(can("listAddresses(java.lang.String)"), "with a signature");
         assert!(!can("forceFailover()"), "another operation");
+
+        // hawtio domain is no longer unchecked (Artemis 2.58 RBAC hardening).
+        let hawtio =
+            ObjectName::parse("hawtio:type=security,area=jmx,name=ArtemisJMXSecurity").unwrap();
+        assert!(!rbac().visible(&broker, subject.clone(), &hawtio));
+        assert!(!rbac().can_invoke(&broker, subject.clone(), &hawtio, "canInvoke"));
+        assert!(
+            rbac()
+                .check(&broker, subject.clone(), &hawtio, "canInvoke")
+                .is_err()
+        );
+        // Default view_permission_method_match_pattern includes canInvoke -> View permission.
+        assert_eq!(Rbac::permission(&broker, "canInvoke"), CheckType::View);
+
+        let mut admin = Subject::default();
+        admin.add(saranga_security::jaas::Principal::Role("admin".to_owned()));
+        let admin = Some(Arc::new(admin));
+        assert!(rbac().visible(&broker, admin.clone(), &hawtio));
+        assert!(rbac().can_invoke(&broker, admin.clone(), &hawtio, "canInvoke"));
+        assert!(rbac().check(&broker, admin, &hawtio, "canInvoke").is_ok());
+
         broker.stop().unwrap();
     }
 }

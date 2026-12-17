@@ -36,7 +36,7 @@ pub const KEEP_ALIVE_ADJUSTMENT: i64 = 1500;
 pub const DEFAULT_SERVER_KEEP_ALIVE: i32 = 60;
 pub const DEFAULT_TOPIC_ALIAS_MAX: i32 = TWO_BYTE_INT_MAX;
 pub const DEFAULT_RECEIVE_MAXIMUM: i32 = TWO_BYTE_INT_MAX;
-pub const DEFAULT_MAXIMUM_PACKET_SIZE: i32 = MAX_PACKET_SIZE;
+pub const DEFAULT_MAXIMUM_PACKET_SIZE: i32 = 1024 * 1024;
 pub const DEFAULT_MAXIMUM_IN_FLIGHT_PUBLISH_MESSAGES: i32 = TWO_BYTE_INT_MAX;
 
 /// `MQTT_WILDCARD`: `/` between words, `+` for one and `#` for any.
@@ -62,6 +62,7 @@ pub mod reason {
     pub const NO_SUBSCRIPTION_EXISTED: u8 = 0x11;
     pub const UNSPECIFIED_ERROR: u8 = 0x80;
     pub const MALFORMED_PACKET: u8 = 0x81;
+    pub const PROTOCOL_ERROR: u8 = 0x82;
     pub const IMPLEMENTATION_SPECIFIC_ERROR: u8 = 0x83;
     pub const UNSUPPORTED_PROTOCOL_VERSION: u8 = 0x84;
     pub const CLIENT_IDENTIFIER_NOT_VALID: u8 = 0x85;
@@ -71,6 +72,7 @@ pub mod reason {
     pub const USE_ANOTHER_SERVER: u8 = 0x9C;
     pub const BAD_AUTHENTICATION_METHOD: u8 = 0x8C;
     pub const SESSION_TAKEN_OVER: u8 = 0x8E;
+    pub const PACKET_IDENTIFIER_IN_USE: u8 = 0x91;
     pub const PACKET_IDENTIFIER_NOT_FOUND: u8 = 0x92;
     pub const TOPIC_ALIAS_INVALID: u8 = 0x94;
     pub const PACKET_TOO_LARGE: u8 = 0x95;
@@ -140,12 +142,24 @@ pub fn mqtt_topic(address: &str, wildcard: &WildcardConfig) -> String {
     convert(address, wildcard, &MQTT_WILDCARD)
 }
 
+fn escape_dots(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('.', "\\.")
+}
+
 /// `getCoreQueueFromMqttTopic`: `<share>.<address>` for a shared
-/// subscription, `<client>.<address>` otherwise.
+/// subscription, `<client>.<address>` otherwise. Dots (and backslashes) in the
+/// share name or client ID are escaped so distinct `(client, topic)` pairs
+/// cannot collide on the same core queue name.
 pub fn core_queue(topic_filter: &str, client_id: &str, wildcard: &WildcardConfig) -> String {
     match decompose_shared(topic_filter) {
-        (Some(share), filter) => format!("{share}.{}", core_address(filter, wildcard)),
-        (None, filter) => format!("{client_id}.{}", core_address(filter, wildcard)),
+        (Some(share), filter) => {
+            format!("{}.{}", escape_dots(share), core_address(filter, wildcard))
+        }
+        (None, filter) => format!(
+            "{}.{}",
+            escape_dots(client_id),
+            core_address(filter, wildcard)
+        ),
     }
 }
 
@@ -249,6 +263,25 @@ mod tests {
         assert_eq!(core_queue("$share/g/a/+", "client", &CORE), "g.a.*");
         assert_eq!(decompose_shared("$share/g/a/b"), (Some("g"), "a/b"));
         assert_eq!(decompose_shared("a/b"), (None, "a/b"));
+        // Dots and backslashes in client IDs and share names are escaped.
+        assert_eq!(core_queue("a/b/c", "x.y", &CORE), "x\\.y.a.b.c");
+        assert_eq!(core_queue("a/b/c", "x.y.z", &CORE), "x\\.y\\.z.a.b.c");
+        assert_eq!(core_queue("c", "a.b", &CORE), "a\\.b.c");
+        assert_ne!(
+            core_queue("c", "a.b", &CORE),
+            core_queue("b/c", "a", &CORE),
+            "escaped client ID dots do not collide with topic segments"
+        );
+        assert_eq!(core_queue("a/b", "x\\y", &CORE), "x\\\\y.a.b");
+        assert_eq!(
+            core_queue("$share/x.y/a/b/c", "client", &CORE),
+            "x\\.y.a.b.c"
+        );
+        assert_eq!(
+            core_queue("$share/x.y.z/a/b/c", "client", &CORE),
+            "x\\.y\\.z.a.b.c"
+        );
+        assert_eq!(DEFAULT_MAXIMUM_PACKET_SIZE, 1024 * 1024);
     }
 
     #[test]

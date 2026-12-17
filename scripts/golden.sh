@@ -20,7 +20,7 @@
 set -euo pipefail
 
 SCENARIO="${1:?usage: golden.sh <scenario>}"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="saranga/artemis-ref:$VERSION"
 NAME="saranga-golden-$SCENARIO"

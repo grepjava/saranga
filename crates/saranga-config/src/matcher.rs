@@ -123,7 +123,7 @@ impl Match {
                     return false;
                 }
                 let mut end = pos + 1;
-                while end < input.len() && !is_line_terminator(input[end]) {
+                while end < input.len() {
                     end += 1;
                     if self.match_from(ti + 1, input, end) {
                         return true;
@@ -131,11 +131,7 @@ impl Match {
                 }
                 false
             }
-            Token::Everything => {
-                let rest = &input[pos..];
-                !rest.iter().any(|&c| is_line_terminator(c))
-                    && self.match_from(ti + 1, input, input.len())
-            }
+            Token::Everything => self.match_from(ti + 1, input, input.len()),
         }
     }
 
@@ -192,9 +188,4 @@ impl Match {
         }
         as_ordering(java_len(a) as isize - java_len(b) as isize)
     }
-}
-
-/// Chars that `.` does not match in a Java regex without DOTALL.
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
 }

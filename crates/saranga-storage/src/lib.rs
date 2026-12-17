@@ -15,6 +15,7 @@ pub mod ids;
 pub mod java;
 pub mod message;
 mod record;
+pub mod table;
 
 pub use codec::RecordCodec;
 pub use id_generator::{

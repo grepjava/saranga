@@ -730,7 +730,13 @@ fn federations() {
              </federation>
            </federations>"##,
     );
-    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(
+        c.warnings,
+        [saranga_config::Warning::Deprecated {
+            name: "federation".to_owned(),
+            alternative: "amqp-federation",
+        }]
+    );
     assert_eq!(c.federation_downstream_authorization, ["a", "b", "c"]);
     let f = &c.federations[0];
     assert_eq!(f.name, "f1");
@@ -749,8 +755,7 @@ fn federations() {
     );
     assert_eq!(uc.retry_interval, 100);
     assert_eq!(uc.retry_interval_multiplier, 2.0);
-    // Artemis 2.57 does not read share-connection.
-    assert!(!uc.share_connection);
+    assert!(uc.share_connection);
     assert_eq!(
         (
             uc.connection_ttl,
@@ -798,8 +803,7 @@ fn federations() {
     let Some(FederationPolicyConfig::Address(a)) = f.policy("ap") else {
         panic!()
     };
-    // max-hops is not read; Artemis reads max-consumers in its place.
-    assert_eq!(a.max_hops, 0);
+    assert_eq!(a.max_hops, 2);
     assert_eq!(a.includes, ["news.#"]);
     assert_eq!(a.auto_delete, Some(true));
     assert_eq!(a.auto_delete_delay, Some(10));
@@ -808,7 +812,7 @@ fn federations() {
     assert_eq!(f.transformer("t").unwrap().class_name, "org.foo.T");
 
     let c = parse(
-        r##"<federations><federation name="f"><address-policy name="ap" max-consumers="3"/></federation></federations>"##,
+        r##"<federations><federation name="f"><address-policy name="ap" max-hops="3"/></federation></federations>"##,
     );
     let Some(FederationPolicyConfig::Address(a)) = c.federations[0].policy("ap") else {
         panic!()
@@ -938,4 +942,112 @@ fn broker_connections() {
         r#"<broker-connections><amqp-connection uri="tcp://a" name="x" retry-interval="0"/></broker-connections>"#,
     );
     assert!(e.to_string().contains("retry-interval"), "{e}");
+}
+
+#[test]
+fn artemis_258_config_additions() {
+    use saranga_config::{AmqpConnectionElement as E, BrokerConfig, Validation};
+    let xml = r##"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+      <connectors><connector name="c">tcp://localhost:61616</connector></connectors>
+      <acceptors>
+        <acceptor name="a">tcp://0.0.0.0:61616?stompMaxFrameSize=2048;stompInitialMaxFrameSize=512;mqttMaxPacketSize=4096;rejectUnexpectedDuplicatePacketId=true;openwireInitialMaxFrameSize=1024;openwireMaxFrameSize=8192;openwireMaxInflatedMessageDataSize=16384</acceptor>
+      </acceptors>
+      <address-settings>
+        <address-setting match="orders.#">
+          <preserve-delivery-count-on-redistribution>true</preserve-delivery-count-on-redistribution>
+        </address-setting>
+      </address-settings>
+      <cluster-connections>
+        <cluster-connection name="cc">
+          <connector-ref>c</connector-ref>
+          <scale-down-reaper-period>2500</scale-down-reaper-period>
+          <scale-down-reaper-grace-ticks>4</scale-down-reaper-grace-ticks>
+          <scale-down-reaper-max-attempts>12</scale-down-reaper-max-attempts>
+          <treat-disconnect-as-permanent>false</treat-disconnect-as-permanent>
+        </cluster-connection>
+      </cluster-connections>
+      <broker-connections>
+        <amqp-connection uri="tcp://a:5672" name="bc">
+          <federation>
+            <local-address-policy name="ap" auto-create="true" auto-delete="false"/>
+            <local-queue-policy name="qp" auto-create="true" auto-delete="true" auto-delete-delay="5000" auto-delete-message-count="-1"/>
+          </federation>
+        </amqp-connection>
+      </broker-connections>
+      <security-settings>
+        <security-setting-plugin class-name="org.apache.activemq.artemis.core.server.impl.LegacyLDAPSecuritySettingPlugin">
+          <setting name="initialContextFactory" value="com.sun.jndi.ldap.LdapCtxFactory"/>
+        </security-setting-plugin>
+      </security-settings>
+    </core></configuration>"##;
+
+    let deployed =
+        BrokerConfig::parse_validated(xml, |_| None, Validation::Deploy { jms: true }).unwrap();
+    assert_eq!(
+        deployed.view_permission_method_match_pattern,
+        "^(get|is|count|list|browse|query|canInvoke).*$"
+    );
+    assert_eq!(
+        deployed.address_settings[0]
+            .1
+            .preserve_delivery_count_on_redistribution,
+        Some(true)
+    );
+    let cc = &deployed.cluster_connections[0];
+    assert_eq!(cc.scale_down_reaper_period, 2500);
+    assert_eq!(cc.scale_down_reaper_grace_ticks, 4);
+    assert_eq!(cc.scale_down_reaper_max_attempts, 12);
+    assert!(!cc.treat_disconnect_as_permanent);
+
+    let E::Federation(f) = &deployed.broker_connections[0].elements[0] else {
+        panic!();
+    };
+    assert_eq!(f.local_address_policies[0].auto_create, Some(true));
+    assert_eq!(f.local_queue_policies[0].auto_create, Some(true));
+    assert_eq!(f.local_queue_policies[0].auto_delete, Some(true));
+    assert_eq!(f.local_queue_policies[0].auto_delete_delay, Some(5000));
+    assert_eq!(
+        f.local_queue_policies[0].auto_delete_message_count,
+        Some(-1)
+    );
+
+    // All 7 new acceptor keys must be placed in TransportParams.params, not extra.
+    let tp = deployed.acceptors[0].transport_params();
+    for key in [
+        "stompMaxFrameSize",
+        "stompInitialMaxFrameSize",
+        "mqttMaxPacketSize",
+        "rejectUnexpectedDuplicatePacketId",
+        "openwireInitialMaxFrameSize",
+        "openwireMaxFrameSize",
+        "openwireMaxInflatedMessageDataSize",
+    ] {
+        assert!(
+            tp.params.iter().any(|(k, _)| k == key),
+            "missing {key} in params: {:?}",
+            tp.params
+        );
+        assert!(
+            !tp.extra.iter().any(|(k, _)| k == key),
+            "unexpected {key} in extra"
+        );
+    }
+
+    // Deploy reads security-setting-plugin; Reload skips it (ARTEMIS-6368).
+    assert_eq!(deployed.security_setting_plugins.len(), 1);
+    let reloaded = BrokerConfig::parse_validated(xml, |_| None, Validation::Reload).unwrap();
+    assert!(reloaded.security_setting_plugins.is_empty());
+
+    let cfg_deploy = saranga_config::configuration::read_configuration(
+        xml,
+        |_| None,
+        Validation::Deploy { jms: true },
+        None,
+    )
+    .unwrap();
+    assert_eq!(cfg_deploy.security_setting_plugins.len(), 1);
+    let cfg_reload =
+        saranga_config::configuration::read_configuration(xml, |_| None, Validation::Reload, None)
+            .unwrap();
+    assert!(cfg_reload.security_setting_plugins.is_empty());
 }

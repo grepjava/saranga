@@ -592,3 +592,87 @@ fn a_grant_from_settings_changed_meanwhile_is_not_cached() {
         "the revoked permission is not served from the cache"
     );
 }
+
+#[test]
+fn reauthentication_failure_invokes_hook_for_non_management_connections() {
+    struct ToggleUsers(std::sync::atomic::AtomicBool);
+    impl crate::UserDirectory for ToggleUsers {
+        fn user(&self, user: &str) -> Option<(String, Option<Vec<String>>)> {
+            (user == "alice").then(|| {
+                let pw = if self.0.load(Ordering::SeqCst) {
+                    "pw1"
+                } else {
+                    "pw2"
+                };
+                (pw.to_owned(), Some(vec!["amq".to_owned()]))
+            })
+        }
+    }
+
+    let mut config = SecurityStoreConfig::from_broker(&BrokerConfig::default());
+    config.enabled = true;
+    config.authentication_cache_size = 0;
+    let mut repo = HierarchicalRepository::new(Default::default());
+    repo.set_default(Some(SecuritySetting::default()));
+    let users = Arc::new(ToggleUsers(std::sync::atomic::AtomicBool::new(true)));
+    let manager = Arc::new(crate::BasicSecurityManager::new(users.clone()));
+    let store = SecurityStore::new(config, repo, manager);
+
+    type RecordedFailures = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+    let recorded: RecordedFailures = Default::default();
+    let rec_clone = recorded.clone();
+    store.on_reauthentication_failure(Arc::new(move |user, conn_id| {
+        rec_clone
+            .lock()
+            .unwrap()
+            .push((user.map(str::to_owned), conn_id.to_owned()));
+    }));
+
+    // Password changes so re-authentication during permission check fails.
+    users.0.store(false, Ordering::SeqCst);
+
+    // Non-management connection with connection_id invokes the hook.
+    let client_auth = SecurityAuth {
+        username: Some("alice".to_owned()),
+        password: Some("pw1".to_owned()),
+        connection: Arc::new(ConnectionInfo {
+            connection_id: Some("conn-42".to_owned()),
+            remote_address: "127.0.0.1:5000".to_owned(),
+            ..ConnectionInfo::default()
+        }),
+        ..SecurityAuth::default()
+    };
+    assert!(
+        store
+            .check("orders", None, CheckType::Send, &client_auth)
+            .is_err()
+    );
+    assert_eq!(
+        recorded.lock().unwrap().as_slice(),
+        &[(Some("alice".to_owned()), "conn-42".to_owned())]
+    );
+
+    // Management connection must NOT invoke the hook.
+    let mgmt_auth = SecurityAuth {
+        management: true,
+        ..client_auth.clone()
+    };
+    assert!(
+        store
+            .check("orders", None, CheckType::Send, &mgmt_auth)
+            .is_err()
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Connection without connection_id must NOT invoke the hook.
+    let no_id_auth = SecurityAuth {
+        connection: Arc::new(ConnectionInfo::default()),
+        ..client_auth
+    };
+    assert!(
+        store
+            .check("orders", None, CheckType::Send, &no_id_auth)
+            .is_err()
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+}

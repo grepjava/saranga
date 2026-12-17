@@ -98,7 +98,7 @@ N2, N3 = by_name.get("node2"), by_name.get("node3")
 status, b = request("GET", f"/nodes/{N3}/broker")
 check("node 3's status has its node ID", status == 200 and b["attributes"].get("NodeID") == N3, b)
 check("node 3's status has its version",
-      status == 200 and b["attributes"].get("Version") == "2.57.0", b)
+      status == 200 and b["attributes"].get("Version") == "2.58.0", b)
 status, b = request("GET", "/nodes/local/broker")
 check("/nodes/local/... is this broker", status == 200 and b["attributes"].get("NodeID") == local, b)
 status, b = request("GET", f"/nodes/{local}/broker")

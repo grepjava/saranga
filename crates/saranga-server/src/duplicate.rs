@@ -183,6 +183,26 @@ impl DuplicateIdCache {
         }
     }
 
+    /// `deleteFromCache(id, tx)`: removes an ID (including any in-flight
+    /// reservation) and, when persistent, deletes its record inside transaction
+    /// `tx`. Returns `(removed, persistent)`.
+    pub fn remove_in_tx(&mut self, id: &[u8], tx: i64) -> StoreResult<(bool, bool)> {
+        let mut persistent = false;
+        if let Some(&slot) = self.index.get(id)
+            && let Some((_, record)) = self.slots[slot]
+            && let Some(s) = &self.storage
+        {
+            s.delete_record_tx(tx, record)?;
+            persistent = true;
+        }
+        let mut removed = self.reserved.remove(id).is_some();
+        if let Some(slot) = self.index.remove(id) {
+            self.slots[slot] = None;
+            removed = true;
+        }
+        Ok((removed, persistent))
+    }
+
     /// `deleteFromCache`: removes an ID (including any in-flight reservation)
     /// and deletes its record. False when it was not there.
     pub fn remove(&mut self, id: &[u8]) -> bool {
@@ -282,7 +302,7 @@ impl std::fmt::Debug for PendingId {
 
 impl PendingId {
     pub fn apply(self) {
-        lock(&self.cache).add_in_memory(self.id, self.record);
+        lock(&self.cache).confirm(self.id, self.record);
     }
 
     /// Holds the ID, already checked, as a duplicate: a prepared branch's
@@ -292,6 +312,7 @@ impl PendingId {
         Reservation {
             cache: self.cache.clone(),
             id: self.id.clone(),
+            armed: true,
         }
     }
 
@@ -338,6 +359,7 @@ impl PendingId {
             .map(|d| Reservation {
                 cache: d.cache.clone(),
                 id: d.id.clone(),
+                armed: true,
             })
             .collect())
     }
@@ -347,6 +369,15 @@ impl PendingId {
 pub struct Reservation {
     cache: CacheRef,
     id: Vec<u8>,
+    armed: bool,
+}
+
+impl Reservation {
+    /// Transfers ownership of the reservation to [`PendingId::apply`] so
+    /// dropping this guard does not release it a second time.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl std::fmt::Debug for Reservation {
@@ -357,7 +388,9 @@ impl std::fmt::Debug for Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        lock(&self.cache).release(&self.id);
+        if self.armed {
+            lock(&self.cache).release(&self.id);
+        }
     }
 }
 
@@ -545,5 +578,34 @@ mod tests {
             PropertyValue::Bytes(vec![1, 2]),
         );
         assert_eq!(duplicate_id_bytes(&m), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn remove_in_tx_drops_reserved_and_stored_entries() {
+        let cache: CacheRef = Arc::new(Mutex::new(DuplicateIdCache::new("a", 4, None)));
+        {
+            let mut c = lock(&cache);
+            c.add_in_memory(b"k1".to_vec(), 1);
+            assert!(c.contains(b"k1"));
+            assert_eq!(c.remove_in_tx(b"k1", 10).unwrap(), (true, false));
+            assert!(!c.contains(b"k1"));
+            assert_eq!(c.remove_in_tx(b"k1", 11).unwrap(), (false, false));
+        }
+
+        // A pending ID whose reservation is removed in a transaction is not
+        // re-added when its original transaction applies.
+        let p = PendingId {
+            cache: cache.clone(),
+            id: b"k2".to_vec(),
+            record: 2,
+        };
+        let mut held = PendingId::hold(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(lock(&cache).remove_in_tx(b"k2", 12).unwrap(), (true, false));
+        assert!(!lock(&cache).contains(b"k2"));
+        for r in &mut held {
+            r.disarm();
+        }
+        p.apply();
+        assert!(!lock(&cache).contains(b"k2"));
     }
 }

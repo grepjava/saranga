@@ -88,7 +88,7 @@ fn inbound_matches_artemis() {
             panic!("{case}: not a message");
         };
         count += 1;
-        let ours = convert::inbound(&msg, &mut format(), NOW);
+        let ours = convert::inbound(&msg, &mut format(), NOW, i32::MAX as usize);
         if let Some(e) = kinds.get("error") {
             let java = String::from_utf8_lossy(e);
             match ours {

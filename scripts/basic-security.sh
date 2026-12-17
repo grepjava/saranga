@@ -10,7 +10,7 @@ set -euo pipefail
 
 BEFORE="${1:?usage: basic-security.sh <before> <after>}"
 AFTER="${2:?usage: basic-security.sh <before> <after>}"
-VERSION="${ARTEMIS_VERSION:-2.57.0}"
+VERSION="${ARTEMIS_VERSION:-2.58.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="saranga/artemis-ref:$VERSION"
 NAME="saranga-basic"

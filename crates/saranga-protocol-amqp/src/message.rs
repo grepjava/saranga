@@ -8,6 +8,7 @@
 //! keeps them in, so a re-encoded message matches Artemis byte for byte.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use saranga_buffer::{PropertyValue, SimpleString, TypedProperties};
 use saranga_buffer::{Reader, Writer};
@@ -29,6 +30,9 @@ static ADDRESS_KEY: std::sync::LazyLock<SimpleString> =
 pub const DEFAULT_PRIORITY: u8 = 4;
 /// `AMQPMessage.MAX_MESSAGE_PRIORITY`.
 pub const MAX_PRIORITY: u8 = 9;
+/// `AMQPMessage.BASE_MEMORY_OVERHEAD`: minimum memory footprint in bytes for
+/// any AMQP message instance.
+pub const BASE_MEMORY_OVERHEAD: i64 = 1300;
 
 /// Message annotations Artemis reads (`AMQPMessageSupport`).
 pub mod annotation {
@@ -144,9 +148,13 @@ pub struct AmqpMessage {
     /// The expiration came from the journal record, not the sections.
     expiration_reload: bool,
     /// Read back from storage and not yet looked at: durable unless its
-    /// header says otherwise (`RELOAD_PERSISTENCE`).
+    /// header says otherwise (`RELOAD_PERSISTENCE`, V1/V2/V3 records).
     reloaded: bool,
+    /// Explicitly set or reloaded durability (V4 / Large records, or `set_durable`).
+    durable: Option<bool>,
     priority: u8,
+    /// Cached immutable memory estimate (`AMQPMessage.memoryEstimate`).
+    memory_estimate: OnceLock<i64>,
 
     // Where the sections are, from the last scan (`scanMessageData`).
     header: Option<Header>,
@@ -163,6 +171,10 @@ pub struct AmqpMessage {
     /// them once.
     properties: Option<Box<Properties>>,
     application_properties_position: Pos,
+    /// Number of entries in the `application-properties` map, parsed during scan.
+    application_properties_count: usize,
+    /// Encoded byte length of the `application-properties` section.
+    application_properties_size: usize,
     /// Decoded application properties, once something read or changed
     /// them.
     application_properties: Option<Vec<(String, Value)>>,
@@ -209,7 +221,9 @@ impl AmqpMessage {
             expiration: 0,
             expiration_reload: false,
             reloaded: false,
+            durable: None,
             priority: DEFAULT_PRIORITY,
+            memory_estimate: OnceLock::new(),
             header: None,
             encoded_header_size: 0,
             delivery_annotations: None,
@@ -218,6 +232,8 @@ impl AmqpMessage {
             scanned: Scanned::default(),
             properties: None,
             application_properties_position: Pos::NONE,
+            application_properties_count: 0,
+            application_properties_size: 0,
             application_properties: None,
             remaining_body_position: Pos::NONE,
             creation_time: 0,
@@ -238,6 +254,7 @@ impl AmqpMessage {
     /// properties are decoded now, as Artemis parses them.
     pub fn make_large(&mut self) {
         self.large = true;
+        self.memory_estimate = OnceLock::new();
         if self.application_properties.is_none()
             && self.application_properties_position.get().is_some()
         {
@@ -339,6 +356,7 @@ impl AmqpMessage {
         // non-durable with no properties. (For a reconstituted message these
         // match what `data` already decoded to.)
         m.reloaded = self.reloaded;
+        m.durable = self.durable;
         if self.header.is_some() {
             m.header = self.header.clone();
         }
@@ -402,8 +420,12 @@ impl AmqpMessage {
         }
         m.application_properties_position = Pos::from(pos(&mut r)?);
         m.remaining_body_position = Pos::from(pos(&mut r)?);
+        let ap_before = r.remaining();
         if let Value::Described(_, body) = value(&mut r)? {
-            m.application_properties = Some(string_map(*body)?);
+            let ap = string_map(*body)?;
+            m.application_properties_size = ap_before - r.remaining();
+            m.application_properties_count = ap.len();
+            m.application_properties = Some(ap);
         }
         if let Some(Timestamp(t)) = m.properties.as_ref().and_then(|p| p.absolute_expiry_time)
             && t > 0
@@ -419,42 +441,72 @@ impl AmqpMessage {
         if !r.is_empty() {
             m.reencoded = r.bool().map_err(bad)?;
         }
+        // V2 persisted metadata map fields override saved_encoding defaults.
+        if let Some(exp) = record.expiration {
+            m.expiration = exp;
+            m.expiration_reload = true;
+        }
+        if let Some(reencoded) = record.reencoded {
+            m.reencoded = reencoded;
+        }
+        if let Some(priority) = record.priority {
+            m.priority = (priority as u8).min(MAX_PRIORITY);
+        }
+        if let Some(est) = record.memory_estimate
+            && est > 0
+        {
+            let _ = m.memory_estimate.set(i64::from(est));
+        }
+        m.durable = Some(record.durable);
         m.reloaded = record.durable;
         Ok(m)
     }
 
-    /// `saveEncoding`: the positions and the decoded sections.
+    /// `AMQPLargeMessage.saveEncoding`: the positions and the decoded sections
+    /// (without the V1 trailing expiration and re-encoded flag).
     fn saved_encoding(&self) -> Vec<u8> {
         let mut w = Writer::new();
+        self.write_saved_encoding(&mut w);
+        w.into_vec()
+    }
+
+    /// `AMQPLargeMessagePersister` (V1): `saveEncoding`, followed by the
+    /// expiration and the re-encoded flag.
+    fn saved_encoding_v1(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.write_saved_encoding(&mut w);
+        w.i64(self.expiration);
+        w.byte_buf_bool(self.reencoded);
+        w.into_vec()
+    }
+
+    fn write_saved_encoding(&self, w: &mut Writer) {
         let pos = |w: &mut Writer, p: Option<usize>| {
             w.i32(p.map_or(-1, |p| p as i32));
         };
         let value = |w: &mut Writer, v: Option<Vec<u8>>| {
             w.bytes(&v.unwrap_or_else(|| vec![codec::code::NULL]));
         };
-        pos(&mut w, self.header_position.get());
+        pos(w, self.header_position.get());
         w.i32(self.encoded_header_size as i32);
-        value(&mut w, self.header.as_ref().map(Composite::to_bytes));
-        pos(&mut w, self.delivery_annotations_position.get());
+        value(w, self.header.as_ref().map(Composite::to_bytes));
+        pos(w, self.delivery_annotations_position.get());
         w.i32(self.encoded_delivery_annotations_size as i32);
-        pos(&mut w, self.message_annotations_position.get());
+        pos(w, self.message_annotations_position.get());
         value(
-            &mut w,
+            w,
             self.message_annotations().map(|ma| {
                 let mut out = Vec::new();
                 encode_annotations(section::MESSAGE_ANNOTATIONS, &ma, &mut out);
                 out
             }),
         );
-        pos(&mut w, self.properties_position.get());
+        pos(w, self.properties_position.get());
+        value(w, self.properties().as_deref().map(Composite::to_bytes));
+        pos(w, self.application_properties_position.get());
+        pos(w, self.remaining_body_position.get());
         value(
-            &mut w,
-            self.properties().as_deref().map(Composite::to_bytes),
-        );
-        pos(&mut w, self.application_properties_position.get());
-        pos(&mut w, self.remaining_body_position.get());
-        value(
-            &mut w,
+            w,
             self.application_properties.as_ref().map(|ap| {
                 let mut out = Vec::new();
                 encode_section(
@@ -469,9 +521,6 @@ impl AmqpMessage {
                 out
             }),
         );
-        w.i64(self.expiration);
-        w.byte_buf_bool(self.reencoded);
-        w.into_vec()
     }
 
     /// `setConnectionID`.
@@ -502,6 +551,18 @@ impl AmqpMessage {
         // reloadAddress: the persisted address, without touching the extra
         // properties.
         m.address = record.address.clone();
+        // V4 persisted metadata: durable, priority, memory_estimate.
+        if let Some(d) = record.durable {
+            m.durable = Some(d);
+        }
+        if let Some(p) = record.priority {
+            m.priority = (p as u8).min(MAX_PRIORITY);
+        }
+        if let Some(est) = record.memory_estimate
+            && est > 0
+        {
+            let _ = m.memory_estimate.set(i64::from(est));
+        }
         Ok(m)
     }
 
@@ -516,11 +577,15 @@ impl AmqpMessage {
         if !self.expiration_reload {
             self.expiration = 0;
         }
+        self.durable = None;
         self.priority = DEFAULT_PRIORITY;
+        self.memory_estimate = OnceLock::new();
         self.encoded_header_size = 0;
         self.delivery_annotations = None;
         self.encoded_delivery_annotations_size = 0;
         self.application_properties_position = Pos::NONE;
+        self.application_properties_count = 0;
+        self.application_properties_size = 0;
         self.remaining_body_position = Pos::NONE;
         self.creation_time = 0;
         self.group_id = None;
@@ -579,8 +644,17 @@ impl AmqpMessage {
                     self.scan_properties(data, &mut d)?;
                 }
                 Some(section::APPLICATION_PROPERTIES) => {
-                    d.skip()?;
+                    let after_desc = d.position();
+                    match parse_ap_count_and_skip(&mut d, self.message_id) {
+                        Some(count) => self.application_properties_count = count,
+                        None => {
+                            self.application_properties_count = 0;
+                            d.set_position(after_desc);
+                            d.skip()?;
+                        }
+                    }
                     self.application_properties_position = Pos::at(start);
+                    self.application_properties_size = d.position() - start;
                     if d.has_remaining() {
                         self.remaining_body_position = Pos::at(d.position());
                     }
@@ -735,6 +809,9 @@ impl AmqpMessage {
 
     /// `isDurable`.
     pub fn is_durable(&self) -> bool {
+        if let Some(d) = self.durable {
+            return d;
+        }
         match self.header.as_ref().and_then(|h| h.durable) {
             Some(d) => d,
             None => self.reloaded,
@@ -867,28 +944,43 @@ impl AmqpMessage {
         self.data.len() - self.encoded_delivery_annotations_size
     }
 
-    /// `getMemoryEstimate`: `Message.memoryOffset` and the data, with the
-    /// application properties' encoding again once they are decoded
-    /// (`AMQPStandardMessage`), or twice the offset for a large message,
-    /// whose body Artemis keeps in its file (`AMQPLargeMessage`).
-    pub fn memory_estimate(&self) -> i64 {
-        const MEMORY_OFFSET: i64 = 352;
+    /// `getApplicationPropertiesCount`: number of entries in the
+    /// `application-properties` map.
+    pub fn application_properties_count(&self) -> usize {
+        self.application_properties_count
+    }
+
+    /// `getApplicationPropertiesEncodingSize`: encoded byte length of the
+    /// `application-properties` section.
+    fn application_properties_encoding_size(&self) -> usize {
         if self.large {
-            return 2 * MEMORY_OFFSET;
+            return self.application_properties_size;
         }
-        let decoded = match (
-            &self.application_properties,
-            self.application_properties_position.get(),
-        ) {
-            (Some(_), Some(pos)) => {
-                self.remaining_body_position
-                    .get()
-                    .unwrap_or(self.data.len())
-                    - pos
+        match self.application_properties_position.get() {
+            None => 0,
+            Some(pos) => self
+                .remaining_body_position
+                .get()
+                .unwrap_or(self.data.len())
+                .saturating_sub(pos),
+        }
+    }
+
+    /// `getMemoryEstimate`: cached, immutable estimate matching Artemis 2.58.0
+    /// (`AMQPStandardMessage` / `AMQPLargeMessage`):
+    /// - Standard: `BASE_MEMORY_OVERHEAD + data.len() + ap_encoding_size * 2 + ap_count * 4`
+    /// - Large: `BASE_MEMORY_OVERHEAD + extra_properties_encode_size + ap_encoding_size * 2 + ap_count * 4`
+    pub fn memory_estimate(&self) -> i64 {
+        *self.memory_estimate.get_or_init(|| {
+            let ap_size = self.application_properties_encoding_size();
+            let ap_count = self.application_properties_count;
+            if self.large {
+                let extra_size = self.extra_properties_typed().map_or(0, |p| p.encode_size());
+                BASE_MEMORY_OVERHEAD + (extra_size + ap_size * 2 + ap_count * 4) as i64
+            } else {
+                BASE_MEMORY_OVERHEAD + (self.data.len() + ap_size * 2 + ap_count * 4) as i64
             }
-            _ => 0,
-        };
-        MEMORY_OFFSET + (self.data.len() + decoded) as i64
+        })
     }
 
     // ------------------------------------------------------------ changing
@@ -1000,6 +1092,13 @@ impl AmqpMessage {
         self.extra_mut().insert(SimpleString::from(key), value);
     }
 
+    /// `removeBrokerProperty`: mirrors [`Self::set_broker_property`], removing
+    /// both the `x-opt-` annotation and the extra property.
+    pub fn remove_broker_property(&mut self, key: &str) -> Option<PropertyValue> {
+        self.remove_annotation(&to_annotation_name(key));
+        self.remove_extra_property(key)
+    }
+
     /// `putExtraBytesProperty`: kept with the message, not in its encoding.
     pub fn set_extra_property(&mut self, key: &str, value: PropertyValue) {
         self.extra_mut().insert(SimpleString::from(key), value);
@@ -1059,6 +1158,7 @@ impl AmqpMessage {
     /// `setDurable`.
     pub fn set_durable(&mut self, durable: bool) {
         self.header.get_or_insert_with(Header::default).durable = Some(durable);
+        self.durable = Some(durable);
     }
 
     /// `setPriority`.
@@ -1152,9 +1252,8 @@ impl AmqpMessage {
 
     // --------------------------------------------------------- persisting
 
-    /// The record `AMQPMessagePersisterV3` writes.
-    pub fn record(&self) -> AmqpMessageRecord {
-        let extra = self.extra.as_ref().map(|e| {
+    fn extra_properties_typed(&self) -> Option<TypedProperties> {
+        self.extra.as_ref().map(|e| {
             let mut p = TypedProperties::new();
             for (k, v) in e.iter() {
                 p.insert(k.clone(), v.clone());
@@ -1164,35 +1263,96 @@ impl AmqpMessage {
                 p = empty_properties();
             }
             p
-        });
-        AmqpMessageRecord {
-            persister_id: persister::AMQP_MESSAGE_V3,
-            message_id: self.message_id,
-            message_format: self.message_format,
-            address: self.address(),
-            data: self.data.to_vec(),
-            extra_properties: extra,
-            expiration: Some(self.expiration),
+        })
+    }
+
+    /// The record `AMQPMessagePersisterV3` (`wire_version == 1`) or
+    /// `AMQPMessagePersisterV4` (`wire_version >= 2`) writes.
+    pub fn record_for_wire(&self, wire_version: u8) -> AmqpMessageRecord {
+        let extra = self.extra_properties_typed();
+        if wire_version == 1 {
+            AmqpMessageRecord {
+                persister_id: persister::AMQP_MESSAGE_V3,
+                message_id: self.message_id,
+                message_format: self.message_format,
+                address: self.address(),
+                data: self.data.to_vec(),
+                extra_properties: extra,
+                expiration: Some(self.expiration),
+                durable: None,
+                memory_estimate: None,
+                priority: None,
+            }
+        } else {
+            AmqpMessageRecord {
+                persister_id: persister::AMQP_MESSAGE_V4,
+                message_id: self.message_id,
+                message_format: self.message_format,
+                address: self.address(),
+                data: self.data.to_vec(),
+                extra_properties: extra,
+                expiration: Some(self.expiration),
+                durable: Some(self.is_durable()),
+                memory_estimate: Some(self.memory_estimate() as i32),
+                priority: Some(self.priority as i8),
+            }
         }
+    }
+
+    /// The record written with the default embed wire version.
+    pub fn record(&self) -> AmqpMessageRecord {
+        self.record_for_wire(saranga_server::message::default_amqp_embed_wire_version())
+    }
+
+    pub fn persisted_for_wire(&self, wire_version: u8) -> PersistedMessage {
+        if self.large {
+            return PersistedMessage::AmqpLarge(self.large_record_for_wire(wire_version));
+        }
+        PersistedMessage::Amqp(self.record_for_wire(wire_version))
     }
 
     pub fn persisted(&self) -> PersistedMessage {
-        if self.large {
-            return PersistedMessage::AmqpLarge(self.large_record());
-        }
-        PersistedMessage::Amqp(self.record())
+        self.persisted_for_wire(saranga_server::message::default_amqp_embed_wire_version())
     }
 
-    /// The record `AMQPLargeMessagePersister` writes.
-    pub fn large_record(&self) -> AmqpLargeMessageRecord {
-        AmqpLargeMessageRecord {
-            message_id: self.message_id,
-            durable: self.is_durable(),
-            message_format: self.message_format,
-            address: self.address(),
-            extra_properties: self.record().extra_properties,
-            saved_encoding: self.saved_encoding(),
+    /// The record `AMQPLargeMessagePersister` (`wire_version == 1`) or
+    /// `AMQPLargeMessagePersisterV2` (`wire_version >= 2`) writes.
+    pub fn large_record_for_wire(&self, wire_version: u8) -> AmqpLargeMessageRecord {
+        let extra = self.extra_properties_typed();
+        if wire_version == 1 {
+            AmqpLargeMessageRecord {
+                persister_id: persister::AMQP_LARGE_MESSAGE,
+                message_id: self.message_id,
+                durable: self.is_durable(),
+                message_format: self.message_format,
+                address: self.address(),
+                extra_properties: extra,
+                saved_encoding: self.saved_encoding_v1(),
+                expiration: None,
+                memory_estimate: None,
+                priority: None,
+                reencoded: None,
+            }
+        } else {
+            AmqpLargeMessageRecord {
+                persister_id: persister::AMQP_LARGE_MESSAGE_V2,
+                message_id: self.message_id,
+                durable: self.is_durable(),
+                message_format: self.message_format,
+                address: self.address(),
+                extra_properties: extra,
+                saved_encoding: self.saved_encoding(),
+                expiration: Some(self.expiration),
+                memory_estimate: Some(self.memory_estimate() as i32),
+                priority: Some(self.priority as i8),
+                reencoded: Some(self.reencoded),
+            }
         }
+    }
+
+    /// The large-message record written with the default embed wire version.
+    pub fn large_record(&self) -> AmqpLargeMessageRecord {
+        self.large_record_for_wire(saranga_server::message::default_amqp_embed_wire_version())
     }
 
     /// `getSendBuffer(deliveryCount)`: the encoding a consumer receives.
@@ -1305,6 +1465,75 @@ impl AmqpMessage {
         out.extend(&self.data[position.min(self.data.len())..]);
         out
     }
+}
+
+/// `AMQPMessage.parseApCountAndSkip`: reads the entry count of an
+/// `application-properties` map without decoding its entries and skips past
+/// it. Returns `None` on invalid encoding after logging `AMQ111015`.
+fn parse_ap_count_and_skip(d: &mut Decoder<'_>, message_id: i64) -> Option<usize> {
+    let pos = d.position();
+    let rest = d.rest();
+    let &code = rest.first()?;
+    let (count, advance) = match code {
+        codec::code::MAP8 => {
+            if rest.len() < 2 {
+                tracing::warn!(
+                    "AMQ111015: AMQP message {message_id} has invalid application properties encoding. Invalid size on encoding"
+                );
+                return None;
+            }
+            let size = usize::from(rest[1]);
+            if size < 1 || 2 + size > rest.len() {
+                tracing::warn!(
+                    "AMQ111015: AMQP message {message_id} has invalid application properties encoding. Invalid size on encoding"
+                );
+                return None;
+            }
+            let count = usize::from(rest[2]);
+            (count, 2 + size)
+        }
+        codec::code::MAP32 => {
+            if rest.len() < 5 {
+                tracing::warn!(
+                    "AMQ111015: AMQP message {message_id} has invalid application properties encoding. Invalid size on encoding"
+                );
+                return None;
+            }
+            let size = i32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]);
+            if size < 4 || (size as usize) > rest.len() - 5 {
+                tracing::warn!(
+                    "AMQ111015: AMQP message {message_id} has invalid application properties encoding. Invalid size on encoding"
+                );
+                return None;
+            }
+            let count = i32::from_be_bytes([rest[5], rest[6], rest[7], rest[8]]);
+            if count < 0 {
+                tracing::warn!(
+                    "AMQ111015: AMQP message {message_id} has invalid application properties encoding. invalid properties count"
+                );
+                return None;
+            }
+            (count as usize, 5 + size as usize)
+        }
+        codec::code::NULL => {
+            d.set_position(pos + 1);
+            return Some(0);
+        }
+        _ => {
+            tracing::warn!(
+                "AMQ111015: AMQP message {message_id} has invalid application properties encoding. Invalid encoding type"
+            );
+            return None;
+        }
+    };
+    if count % 2 != 0 {
+        tracing::warn!(
+            "AMQ111015: AMQP message {message_id} has invalid application properties encoding. invalid properties count"
+        );
+        return None;
+    }
+    d.set_position(pos + advance);
+    Some(count / 2)
 }
 
 /// An empty `TypedProperties` that is not null.
@@ -1476,5 +1705,185 @@ mod repeated_key_tests {
         assert_eq!(m.application_properties().len(), 2);
         assert_eq!(m.annotation("x-opt-a"), Some(s("last")));
         assert_eq!(m.message_annotations().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn memory_estimate_uses_base_overhead_and_is_immutable() {
+        use saranga_storage::RecordCodec;
+
+        // No application properties: BASE_MEMORY_OVERHEAD + data.len().
+        let mut plain = Vec::new();
+        encode_section(section::AMQP_VALUE, Value::string("hello"), &mut plain);
+        let msg = AmqpMessage::new(0, plain.clone(), 0).unwrap();
+        assert_eq!(msg.application_properties_count(), 0);
+        assert_eq!(
+            msg.memory_estimate(),
+            BASE_MEMORY_OVERHEAD + plain.len() as i64
+        );
+
+        // MAP8 application properties: 1300 + data.len() + ap_size * 2 + ap_count * 4.
+        let mut ap_section = Vec::new();
+        encode_section(
+            section::APPLICATION_PROPERTIES,
+            Value::Map(vec![
+                (Value::string("k1"), Value::string("v1")),
+                (Value::string("k2"), Value::Int(42)),
+            ]),
+            &mut ap_section,
+        );
+        let mut body_section = Vec::new();
+        encode_section(
+            section::AMQP_VALUE,
+            Value::string("payload"),
+            &mut body_section,
+        );
+        let mut with_ap = ap_section.clone();
+        with_ap.extend_from_slice(&body_section);
+
+        let mut msg = AmqpMessage::new(0, with_ap.clone(), 0).unwrap();
+        msg.set_message_id(77);
+        msg.set_address("orders".into());
+        msg.set_priority(7);
+        msg.set_durable(false);
+        msg.set_expiration(123_456);
+        assert_eq!(msg.application_properties_count(), 2);
+        let expected = BASE_MEMORY_OVERHEAD + (with_ap.len() + ap_section.len() * 2 + 2 * 4) as i64;
+        assert_eq!(msg.memory_estimate(), expected);
+        // Reading application properties must not mutate the estimate.
+        assert_eq!(msg.application_properties().len(), 2);
+        assert_eq!(msg.memory_estimate(), expected);
+
+        // Wire v1 vs v2 persister selection.
+        let v1 = msg.persisted_for_wire(1);
+        assert_eq!(v1.persister_id(), persister::AMQP_MESSAGE_V3);
+        let v2 = msg.persisted_for_wire(2);
+        assert_eq!(v2.persister_id(), persister::AMQP_MESSAGE_V4);
+
+        // V4 encode/decode round-trip preserves metadata and cached memory estimate.
+        let encoded_v4 = v2.encode();
+        let decoded_v4 = PersistedMessage::decode(&encoded_v4).unwrap();
+        let PersistedMessage::Amqp(rec) = &decoded_v4 else {
+            panic!("expected V4 AMQP record");
+        };
+        assert_eq!(rec.persister_id, persister::AMQP_MESSAGE_V4);
+        assert_eq!(rec.durable, Some(false));
+        assert_eq!(rec.priority, Some(7));
+        assert_eq!(rec.expiration, Some(123_456));
+        assert_eq!(rec.memory_estimate, Some(expected as i32));
+
+        let reloaded = AmqpMessage::from_record(rec, 0).unwrap();
+        assert_eq!(reloaded.message_id(), 77);
+        assert_eq!(reloaded.address(), Some(SimpleString::from("orders")));
+        assert!(!reloaded.is_durable());
+        assert_eq!(reloaded.priority(), 7);
+        assert_eq!(reloaded.expiration(), 123_456);
+        assert_eq!(reloaded.memory_estimate(), expected);
+
+        // Describe works cleanly on V4 records.
+        let (_, desc) = crate::describe::describe(&decoded_v4).unwrap();
+        assert!(desc.contains("durable=false"));
+        assert!(desc.contains("messageID=77"));
+    }
+
+    #[test]
+    fn null_and_invalid_application_properties_fall_back_to_zero_count() {
+        // ApplicationProperties(null): 0x00 0x53 0x74 0x40
+        let null_ap = vec![0x00, 0x53, 0x74, codec::code::NULL];
+        let msg = AmqpMessage::new(0, null_ap.clone(), 0).unwrap();
+        assert_eq!(msg.application_properties_count(), 0);
+        assert_eq!(
+            msg.memory_estimate(),
+            BASE_MEMORY_OVERHEAD + (null_ap.len() + null_ap.len() * 2) as i64
+        );
+
+        // Odd entry count in MAP8 (invalid): logs AMQ111015 and falls back to 0.
+        let mut odd_ap = vec![0x00, 0x53, 0x74, codec::code::MAP8, 4, 1, 0xa1, 1, b'k'];
+        encode_section(section::AMQP_VALUE, Value::string("ok"), &mut odd_ap);
+        let msg = AmqpMessage::new(0, odd_ap, 0).unwrap();
+        assert_eq!(msg.application_properties_count(), 0);
+        assert!(msg.memory_estimate() >= BASE_MEMORY_OVERHEAD);
+    }
+
+    #[test]
+    fn large_message_v2_roundtrip_and_memory_estimate() {
+        use saranga_storage::RecordCodec;
+
+        let mut ap_section = Vec::new();
+        encode_section(
+            section::APPLICATION_PROPERTIES,
+            Value::Map(vec![
+                (Value::string("a"), Value::string("one")),
+                (Value::string("b"), Value::string("two")),
+                (Value::string("c"), Value::Int(3)),
+            ]),
+            &mut ap_section,
+        );
+        let mut data = Vec::new();
+        let h = Header {
+            durable: Some(true),
+            priority: Some(8),
+            ..Default::default()
+        };
+        h.encode(&mut data);
+        data.extend_from_slice(&ap_section);
+        encode_section(section::DATA, Value::Binary(vec![0xaa; 64]), &mut data);
+
+        let mut msg = AmqpMessage::new(0, data.clone(), 0).unwrap();
+        msg.set_message_id(555);
+        msg.set_address("big".into());
+        msg.set_expiration(999_999);
+        msg.make_large();
+        msg.reencode(0);
+
+        let extra_size = msg.extra_properties_typed().unwrap().encode_size();
+        let expected_est =
+            BASE_MEMORY_OVERHEAD + (extra_size + ap_section.len() * 2 + 3 * 4) as i64;
+        assert_eq!(msg.memory_estimate(), expected_est);
+
+        // Wire v1 vs v2.
+        let v1 = msg.persisted_for_wire(1);
+        assert_eq!(v1.persister_id(), persister::AMQP_LARGE_MESSAGE);
+        let v2 = msg.persisted_for_wire(2);
+        assert_eq!(v2.persister_id(), persister::AMQP_LARGE_MESSAGE_V2);
+
+        // V2 encode/decode round-trip.
+        let encoded_v2 = v2.encode();
+        let decoded_v2 = PersistedMessage::decode(&encoded_v2).unwrap();
+        let PersistedMessage::AmqpLarge(rec) = &decoded_v2 else {
+            panic!("expected LargeV2 AMQP record");
+        };
+        assert_eq!(rec.persister_id, persister::AMQP_LARGE_MESSAGE_V2);
+        assert!(rec.durable);
+        assert_eq!(rec.expiration, Some(999_999));
+        assert_eq!(rec.priority, Some(8));
+        assert_eq!(rec.reencoded, Some(true));
+        assert_eq!(rec.memory_estimate, Some(expected_est as i32));
+
+        let reloaded = AmqpMessage::from_large_record(rec, data.clone(), 0).unwrap();
+        assert_eq!(reloaded.message_id(), 555);
+        assert_eq!(reloaded.address(), Some(SimpleString::from("big")));
+        assert!(reloaded.is_durable());
+        assert_eq!(reloaded.priority(), 8);
+        assert_eq!(reloaded.expiration(), 999_999);
+        assert_eq!(reloaded.memory_estimate(), expected_est);
+        assert!(reloaded.reencoded);
+
+        // V1 encode/decode round-trip still works cleanly.
+        let encoded_v1 = v1.encode();
+        let PersistedMessage::AmqpLarge(rec_v1) = PersistedMessage::decode(&encoded_v1).unwrap()
+        else {
+            panic!("expected LargeV1 AMQP record");
+        };
+        assert_eq!(rec_v1.persister_id, persister::AMQP_LARGE_MESSAGE);
+        let reloaded_v1 = AmqpMessage::from_large_record(&rec_v1, data, 0).unwrap();
+        assert_eq!(reloaded_v1.expiration(), 999_999);
+        assert!(reloaded_v1.reencoded);
+        assert_eq!(reloaded_v1.memory_estimate(), expected_est);
+
+        // Describe works cleanly on LargeV2 records.
+        let (_, desc) = crate::describe::describe(&decoded_v2).unwrap();
+        assert!(desc.contains("AMQPLargeMessage"));
+        assert!(desc.contains("durable=true"));
+        assert!(desc.contains("messageID=555"));
     }
 }

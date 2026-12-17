@@ -56,7 +56,9 @@ fn received(input: &[u8]) -> AmqpMessage {
 }
 
 fn persisted(n: &dyn NativeMessage) -> Vec<u8> {
-    n.persisted().encode()
+    // Golden fixtures in tests/golden/amqp/messages.txt are Artemis 2.57.0
+    // V3 records (embed wire version 1).
+    n.persisted_for_wire(1).encode()
 }
 
 /// The Java-encoded and Saranga-encoded records differ: says where.
@@ -221,7 +223,27 @@ fn records_reload() {
         };
         let msg = AmqpMessage::from_record(&r, NOW).unwrap();
         assert_eq!(msg.address(), Some(SimpleString::from("addr")), "{case}");
-        assert_eq!(msg.record().encode_record(), r.encode_record(), "{case}");
+        assert_eq!(
+            msg.record_for_wire(1).encode_record(),
+            r.encode_record(),
+            "{case}"
+        );
+        // V4 round-trip preserves metadata and re-encodes identically.
+        let v4_bytes = msg.persisted_for_wire(2).encode();
+        let PersistedMessage::Amqp(v4) = PersistedMessage::decode(&v4_bytes).unwrap() else {
+            panic!("{case}: not a V4 AMQP record");
+        };
+        assert_eq!(
+            v4.persister_id,
+            saranga_storage::ids::persister::AMQP_MESSAGE_V4
+        );
+        let reloaded = AmqpMessage::from_record(&v4, NOW).unwrap();
+        assert_eq!(reloaded.message_id(), msg.message_id(), "{case}");
+        assert_eq!(reloaded.address(), msg.address(), "{case}");
+        assert_eq!(reloaded.is_durable(), msg.is_durable(), "{case}");
+        assert_eq!(reloaded.priority(), msg.priority(), "{case}");
+        assert_eq!(reloaded.expiration(), msg.expiration(), "{case}");
+        assert_eq!(reloaded.memory_estimate(), msg.memory_estimate(), "{case}");
     }
 }
 

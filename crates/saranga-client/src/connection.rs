@@ -62,6 +62,18 @@ const PRE_AUTH_NODE_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// `TransportConstants.DEFAULT_CONNECT_TIMEOUT` (10 s).
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(10_000);
 
+/// How a locator picks the next connector (`ConnectionLoadBalancingPolicy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionLoadBalancingPolicy {
+    /// `RoundRobinConnectionLoadBalancingPolicy`: random starting index, then
+    /// advancing through connectors in turn.
+    #[default]
+    RoundRobin,
+    /// `SequentialConnectionLoadBalancingPolicy`: deterministic starting index
+    /// 0, then `(pos + 1) % max` on each selection.
+    Sequential,
+}
+
 /// Connection settings, with `ServerLocatorImpl` defaults.
 #[derive(Debug, Clone)]
 pub struct ConnectionOptions {
@@ -104,6 +116,9 @@ pub struct ConnectionOptions {
     /// Hears each topology change the server tells of, as a locator
     /// sharing its `Topology` with a cluster connection does.
     pub topology_listener: Option<TopologyHook>,
+    /// `connectionLoadBalancingPolicy`: how connectors are selected from the
+    /// initial list or topology.
+    pub load_balancing_policy: ConnectionLoadBalancingPolicy,
 }
 
 /// A change of the topology a server told of (`notifyNodeUp` and
@@ -156,6 +171,7 @@ impl Default for ConnectionOptions {
             retry_interval_multiplier: defaults::RETRY_INTERVAL_MULTIPLIER,
             max_retry_interval: defaults::MAX_RETRY_INTERVAL,
             topology_listener: None,
+            load_balancing_policy: ConnectionLoadBalancingPolicy::RoundRobin,
         }
     }
 }
@@ -870,13 +886,25 @@ impl Factory {
             .collect()
     }
 
-    /// `RoundRobinConnectionLoadBalancingPolicy.select`: a random start,
-    /// then each in turn.
-    fn select(loc: &mut LocatorState, max: usize) -> usize {
-        let pos = match loc.position {
-            None => random_below(max),
-            Some(p) if p + 1 >= max => 0,
-            Some(p) => p + 1,
+    /// `ConnectionLoadBalancingPolicy.select`: either round-robin (random start)
+    /// or sequential (starting at 0).
+    fn select(loc: &mut LocatorState, policy: ConnectionLoadBalancingPolicy, max: usize) -> usize {
+        let pos = match policy {
+            ConnectionLoadBalancingPolicy::RoundRobin => match loc.position {
+                None => random_below(max),
+                Some(p) if p + 1 >= max => 0,
+                Some(p) => p + 1,
+            },
+            ConnectionLoadBalancingPolicy::Sequential => {
+                if max == 0 {
+                    0
+                } else {
+                    match loc.position {
+                        None => 0,
+                        Some(p) => (p + 1) % max,
+                    }
+                }
+            }
         };
         loc.position = Some(pos);
         pos
@@ -905,12 +933,12 @@ impl Factory {
         let pairs = Self::topology_pairs(&loc);
         let initial = self.initial_connectors(&mut loc);
         if !use_init && !pairs.is_empty() {
-            let pos = Self::select(&mut loc, pairs.len());
+            let pos = Self::select(&mut loc, self.options.load_balancing_policy, pairs.len());
             Some(pairs[pos].clone())
         } else if initial.is_empty() {
             None
         } else {
-            let pos = Self::select(&mut loc, initial.len());
+            let pos = Self::select(&mut loc, self.options.load_balancing_policy, initial.len());
             Some((initial[pos].clone(), None))
         }
     }
@@ -1966,10 +1994,35 @@ mod tests {
     #[test]
     fn round_robin_starts_anywhere_then_goes_in_turn() {
         let mut st = LocatorState::default();
-        let first = Factory::select(&mut st, 3);
+        let policy = ConnectionLoadBalancingPolicy::RoundRobin;
+        let first = Factory::select(&mut st, policy, 3);
         assert!(first < 3);
-        assert_eq!(Factory::select(&mut st, 3), (first + 1) % 3);
-        assert_eq!(Factory::select(&mut st, 3), (first + 2) % 3);
+        assert_eq!(Factory::select(&mut st, policy, 3), (first + 1) % 3);
+        assert_eq!(Factory::select(&mut st, policy, 3), (first + 2) % 3);
+    }
+
+    #[test]
+    fn sequential_starts_at_zero_and_wraps() {
+        let mut st = LocatorState::default();
+        let policy = ConnectionLoadBalancingPolicy::Sequential;
+        assert_eq!(Factory::select(&mut st, policy, 3), 0);
+        assert_eq!(Factory::select(&mut st, policy, 3), 1);
+        assert_eq!(Factory::select(&mut st, policy, 3), 2);
+        assert_eq!(Factory::select(&mut st, policy, 3), 0);
+        assert_eq!(Factory::select(&mut st, policy, 3), 1);
+
+        // Dynamic shrink in topology size matches SequentialConnectionLoadBalancingPolicy.
+        let mut st = LocatorState::default();
+        assert_eq!(Factory::select(&mut st, policy, 5), 0);
+        assert_eq!(Factory::select(&mut st, policy, 5), 1);
+        assert_eq!(Factory::select(&mut st, policy, 5), 2);
+        assert_eq!(Factory::select(&mut st, policy, 2), 1);
+        assert_eq!(Factory::select(&mut st, policy, 2), 0);
+
+        // Zero max resets to 0.
+        let mut st = LocatorState::default();
+        assert_eq!(Factory::select(&mut st, policy, 0), 0);
+        assert_eq!(Factory::select(&mut st, policy, 3), 1);
     }
 
     #[test]

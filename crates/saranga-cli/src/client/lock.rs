@@ -4,8 +4,9 @@
 use anyhow::bail;
 use saranga_server::management::json::Json;
 
+use saranga_storage::table::TableOut;
+
 use super::management::{simple_call, uncaught};
-use super::queue::TableOut;
 use super::{CliError, ConnectionArgs, UsageError};
 
 #[derive(clap::Subcommand, Debug)]
@@ -26,6 +27,9 @@ pub struct ListArgs {
     /// interval in milliseconds. Use -1 to disable (default).
     #[arg(long, default_value_t = -1, allow_negative_numbers = true)]
     sleep: i64,
+    /// Use ASCII table output style
+    #[arg(long)]
+    ascii: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -80,7 +84,7 @@ async fn list(mut args: ListArgs) -> anyhow::Result<()> {
             ))),
             Err(e) => bail!(CliError(format!("jakarta.json.JsonException: {e}"))),
         };
-        print_stats(&locks);
+        print_stats(&locks, args.ascii);
         if args.sleep <= 0 {
             return Ok(());
         }
@@ -93,7 +97,7 @@ async fn list(mut args: ListArgs) -> anyhow::Result<()> {
 }
 
 /// `printStats`: a table of the coordinators' name, ID and status.
-fn print_stats(locks: &[Json]) {
+fn print_stats(locks: &[Json], ascii: bool) {
     if locks.is_empty() {
         println!("\u{1b}[33mNo Lock Coordinators configured\u{1b}[0m");
         println!();
@@ -113,16 +117,19 @@ fn print_stats(locks: &[Json]) {
             sizes[i] = sizes[i].max(width(&cell(lock, key)));
         }
     }
-    let table = TableOut::new("|", 2, sizes);
+    let table = TableOut::new("|", 2, sizes).with_ascii(ascii);
     let centre = [false; 3];
     let titles: Vec<Vec<String>> = fields
         .iter()
         .map(|f| f.split('_').map(str::to_owned).collect())
         .collect();
+    table.print_top_separator();
     table.print_lines(&titles, Some(&centre));
+    table.print_separator();
     for lock in locks {
         let columns: Vec<String> = keys.iter().map(|k| cell(lock, k)).collect();
         table.print(&columns, Some(&centre));
     }
+    table.print_bottom_separator();
     println!();
 }

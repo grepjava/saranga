@@ -47,6 +47,7 @@ impl Pattern {
 #[derive(Debug, Clone)]
 pub struct AddressPolicy {
     pub name: String,
+    pub auto_create: bool,
     pub auto_delete: bool,
     pub auto_delete_delay: i64,
     pub auto_delete_message_count: i64,
@@ -68,6 +69,7 @@ impl AddressPolicy {
     pub fn from_config(e: &AmqpFederationAddressPolicy, wildcards: &WildcardConfiguration) -> Self {
         Self::new(
             e.name.clone(),
+            e.auto_create.unwrap_or(DEFAULT_ADDRESS_AUTO_CREATE),
             e.auto_delete.unwrap_or(false),
             e.auto_delete_delay.unwrap_or(0),
             e.auto_delete_message_count.unwrap_or(0),
@@ -85,6 +87,7 @@ impl AddressPolicy {
     #[allow(clippy::too_many_arguments)] // the policy's constructor
     pub fn new(
         name: String,
+        auto_create: bool,
         auto_delete: bool,
         auto_delete_delay: i64,
         auto_delete_message_count: i64,
@@ -108,6 +111,7 @@ impl AddressPolicy {
                 .collect(),
             any_words: wildcards.any_words,
             name,
+            auto_create,
             auto_delete,
             auto_delete_delay,
             auto_delete_message_count,
@@ -156,6 +160,10 @@ impl AddressPolicy {
 #[derive(Debug, Clone)]
 pub struct QueuePolicy {
     pub name: String,
+    pub auto_create: bool,
+    pub auto_delete: bool,
+    pub auto_delete_delay: i64,
+    pub auto_delete_message_count: i64,
     pub include_federated: bool,
     pub priority_adjustment: i32,
     /// (address match, queue match) pairs.
@@ -177,6 +185,12 @@ impl QueuePolicy {
         };
         Self::new(
             e.name.clone(),
+            e.auto_create.unwrap_or(DEFAULT_QUEUE_AUTO_CREATE),
+            e.auto_delete.unwrap_or(DEFAULT_QUEUE_AUTO_DELETE),
+            e.auto_delete_delay
+                .unwrap_or(DEFAULT_QUEUE_AUTO_DELETE_DELAY),
+            e.auto_delete_message_count
+                .unwrap_or(DEFAULT_QUEUE_AUTO_DELETE_MSG_COUNT),
             e.include_federated,
             e.priority_adjustment.unwrap_or(DEFAULT_PRIORITY_ADJUSTMENT),
             pairs(&e.includes),
@@ -190,6 +204,10 @@ impl QueuePolicy {
     #[allow(clippy::too_many_arguments)] // the policy's constructor
     pub fn new(
         name: String,
+        auto_create: bool,
+        auto_delete: bool,
+        auto_delete_delay: i64,
+        auto_delete_message_count: i64,
         include_federated: bool,
         priority_adjustment: i32,
         includes: Vec<(String, String)>,
@@ -207,6 +225,10 @@ impl QueuePolicy {
             include_matchers: compile(&includes),
             exclude_matchers: compile(&excludes),
             name,
+            auto_create,
+            auto_delete,
+            auto_delete_delay,
+            auto_delete_message_count,
             include_federated,
             priority_adjustment,
             includes,
@@ -334,6 +356,13 @@ pub fn encode_queue_policy(p: &QueuePolicy) -> Vec<u8> {
             QUEUE_PRIORITY_ADJUSTMENT.into(),
             Value::Int(p.priority_adjustment),
         ),
+        (AUTO_CREATE.into(), Value::Boolean(p.auto_create)),
+        (AUTO_DELETE.into(), Value::Boolean(p.auto_delete)),
+        (AUTO_DELETE_DELAY.into(), Value::Long(p.auto_delete_delay)),
+        (
+            AUTO_DELETE_MSG_COUNT.into(),
+            Value::Long(p.auto_delete_message_count),
+        ),
     ];
     let flatten = |v: &[(String, String)]| {
         Value::List(
@@ -357,13 +386,11 @@ pub fn encode_queue_policy(p: &QueuePolicy) -> Vec<u8> {
 pub fn encode_address_policy(p: &AddressPolicy) -> Vec<u8> {
     let mut map: Vec<(String, Value)> = vec![
         (POLICY_NAME.into(), Value::string(p.name.clone())),
-        (ADDRESS_AUTO_DELETE.into(), Value::Boolean(p.auto_delete)),
+        (AUTO_CREATE.into(), Value::Boolean(p.auto_create)),
+        (AUTO_DELETE.into(), Value::Boolean(p.auto_delete)),
+        (AUTO_DELETE_DELAY.into(), Value::Long(p.auto_delete_delay)),
         (
-            ADDRESS_AUTO_DELETE_DELAY.into(),
-            Value::Long(p.auto_delete_delay),
-        ),
-        (
-            ADDRESS_AUTO_DELETE_MSG_COUNT.into(),
+            AUTO_DELETE_MSG_COUNT.into(),
             Value::Long(p.auto_delete_message_count),
         ),
         (ADDRESS_MAX_HOPS.into(), Value::Int(p.max_hops)),
@@ -514,6 +541,18 @@ pub fn decode_command(
             };
             Ok(Received::AddQueuePolicy(QueuePolicy::new(
                 name,
+                get(&map, AUTO_CREATE)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(DEFAULT_QUEUE_AUTO_CREATE),
+                get(&map, AUTO_DELETE)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(DEFAULT_QUEUE_AUTO_DELETE),
+                get(&map, AUTO_DELETE_DELAY)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(DEFAULT_QUEUE_AUTO_DELETE_DELAY),
+                get(&map, AUTO_DELETE_MSG_COUNT)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(DEFAULT_QUEUE_AUTO_DELETE_MSG_COUNT),
                 get(&map, QUEUE_INCLUDE_FEDERATED)
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
@@ -556,11 +595,15 @@ pub fn decode_command(
             };
             let flag = |key: &str| get(&map, key).and_then(Value::as_bool).unwrap_or(false);
             let long = |key: &str| get(&map, key).and_then(Value::as_i64).unwrap_or(0);
+            let auto_create = get(&map, AUTO_CREATE)
+                .and_then(Value::as_bool)
+                .unwrap_or(DEFAULT_ADDRESS_AUTO_CREATE);
             Ok(Received::AddAddressPolicy(AddressPolicy::new(
                 name,
-                flag(ADDRESS_AUTO_DELETE),
-                long(ADDRESS_AUTO_DELETE_DELAY),
-                long(ADDRESS_AUTO_DELETE_MSG_COUNT),
+                auto_create,
+                flag(AUTO_DELETE),
+                long(AUTO_DELETE_DELAY),
+                long(AUTO_DELETE_MSG_COUNT),
                 max_hops,
                 flag(ADDRESS_ENABLE_DIVERT_BINDINGS),
                 flag(ADDRESS_ALLOW_WILDCARD_GROUPINGS),
@@ -603,5 +646,102 @@ pub fn decode_event(m: &AmqpMessage) -> Result<Received, String> {
             })
         }
         _ => Err("Remote sent unknown event.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_and_queue_policy_control_messages_roundtrip_auto_create() {
+        let wc = WildcardConfiguration::default();
+
+        let addr_cfg = AmqpFederationAddressPolicy {
+            name: "addr-p".into(),
+            includes: vec!["news.#".into()],
+            auto_create: Some(false),
+            auto_delete: Some(true),
+            auto_delete_delay: Some(1500),
+            auto_delete_message_count: Some(10),
+            max_hops: 2,
+            ..Default::default()
+        };
+        let addr = AddressPolicy::from_config(&addr_cfg, &wc);
+        assert!(!addr.auto_create);
+        let msg = AmqpMessage::new(0, encode_address_policy(&addr), 0).unwrap();
+        let Received::AddAddressPolicy(decoded) = decode_command(&msg, &wc).unwrap() else {
+            panic!("expected AddAddressPolicy");
+        };
+        assert_eq!(decoded.name, "addr-p");
+        assert!(!decoded.auto_create);
+        assert!(decoded.auto_delete);
+        assert_eq!(decoded.auto_delete_delay, 1500);
+        assert_eq!(decoded.auto_delete_message_count, 10);
+
+        let queue_cfg = AmqpFederationQueuePolicy {
+            name: "queue-p".into(),
+            includes: vec![saranga_config::AmqpQueueMatch {
+                address_match: "#".into(),
+                queue_match: "orders".into(),
+            }],
+            auto_create: Some(true),
+            auto_delete: Some(true),
+            auto_delete_delay: Some(5000),
+            auto_delete_message_count: Some(25),
+            ..Default::default()
+        };
+        let queue = QueuePolicy::from_config(&queue_cfg, &wc);
+        assert!(queue.auto_create);
+        assert!(queue.auto_delete);
+        assert_eq!(queue.auto_delete_delay, 5000);
+        assert_eq!(queue.auto_delete_message_count, 25);
+        let msg = AmqpMessage::new(0, encode_queue_policy(&queue), 0).unwrap();
+        let Received::AddQueuePolicy(decoded) = decode_command(&msg, &wc).unwrap() else {
+            panic!("expected AddQueuePolicy");
+        };
+        assert_eq!(decoded.name, "queue-p");
+        assert!(decoded.auto_create);
+        assert!(decoded.auto_delete);
+        assert_eq!(decoded.auto_delete_delay, 5000);
+        assert_eq!(decoded.auto_delete_message_count, 25);
+    }
+
+    #[test]
+    fn control_messages_without_auto_create_fields_use_backward_compatible_defaults() {
+        let wc = WildcardConfiguration::default();
+
+        // Pre-2.58.0 ADD_ADDRESS_POLICY without `auto-create` defaults to true.
+        let legacy_addr = annotated_map(
+            OPERATION_TYPE,
+            ADD_ADDRESS_POLICY,
+            vec![
+                (POLICY_NAME.into(), Value::string("legacy-addr")),
+                (ADDRESS_MAX_HOPS.into(), Value::Int(1)),
+            ],
+        );
+        let msg = AmqpMessage::new(0, legacy_addr, 0).unwrap();
+        let Received::AddAddressPolicy(decoded) = decode_command(&msg, &wc).unwrap() else {
+            panic!("expected AddAddressPolicy");
+        };
+        assert!(decoded.auto_create);
+        assert!(!decoded.auto_delete);
+        assert_eq!(decoded.auto_delete_delay, 0);
+        assert_eq!(decoded.auto_delete_message_count, 0);
+
+        // Pre-2.58.0 ADD_QUEUE_POLICY without `auto-create`/`auto-delete*` defaults to false/0.
+        let legacy_queue = annotated_map(
+            OPERATION_TYPE,
+            ADD_QUEUE_POLICY,
+            vec![(POLICY_NAME.into(), Value::string("legacy-queue"))],
+        );
+        let msg = AmqpMessage::new(0, legacy_queue, 0).unwrap();
+        let Received::AddQueuePolicy(decoded) = decode_command(&msg, &wc).unwrap() else {
+            panic!("expected AddQueuePolicy");
+        };
+        assert!(!decoded.auto_create);
+        assert!(!decoded.auto_delete);
+        assert_eq!(decoded.auto_delete_delay, 0);
+        assert_eq!(decoded.auto_delete_message_count, 0);
     }
 }

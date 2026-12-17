@@ -132,9 +132,15 @@ pub enum Violation {
 /// Told of each [`Violation`].
 pub type ViolationListener = Arc<dyn Fn(Violation) + Send + Sync>;
 
+/// Invoked when re-authentication during an authorization check fails for a
+/// non-management connection (`ARTEMIS-6380`): receives `(username, connection_id)`.
+pub type ReauthenticationFailureListener = Arc<dyn Fn(Option<&str>, &str) + Send + Sync>;
+
 pub struct SecurityStore {
     /// The broker's notifications (`notificationService`).
     violations: RwLock<Option<ViolationListener>>,
+    /// Hook to close a connection when re-authentication fails (`ARTEMIS-6380`).
+    reauthentication_failure: RwLock<Option<ReauthenticationFailureListener>>,
     config: SecurityStoreConfig,
     repository: RwLock<HierarchicalRepository<SecuritySetting>>,
     manager: Arc<dyn SecurityManager>,
@@ -169,12 +175,33 @@ impl SecurityStore {
             manager,
             counters: SecurityCounters::default(),
             violations: RwLock::default(),
+            reauthentication_failure: RwLock::default(),
         }
     }
 
     /// Who hears of refused logins and permissions.
     pub fn set_violation_listener(&self, listener: ViolationListener) {
         *self.violations.write().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    }
+
+    /// Registers a hook called when re-authentication fails during an
+    /// authorization check on a non-management connection with a connection ID.
+    pub fn on_reauthentication_failure(&self, listener: ReauthenticationFailureListener) {
+        *self
+            .reauthentication_failure
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    }
+
+    fn reauthentication_failed(&self, user: Option<&str>, connection_id: &str) {
+        let listener = self
+            .reauthentication_failure
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(l) = listener {
+            l(user, connection_id);
+        }
     }
 
     fn violation(&self, v: Violation) {
@@ -560,6 +587,11 @@ impl SecurityStore {
             );
             tracing::warn!("AMQ222216: Security problem while authenticating: {e}");
             audit_failed_authentication(&auth.connection, &e);
+            if !auth.management
+                && let Some(conn_id) = auth.connection.connection_id.as_deref()
+            {
+                self.reauthentication_failed(user, conn_id);
+            }
             return Err(e);
         };
         let bare_address = saranga_config::extract_address_name(address);

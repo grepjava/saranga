@@ -860,15 +860,19 @@ impl AddressManager {
         };
         let source_properties: Vec<(Value, Value)> = java_hash_order(vec![
             (
-                ADDRESS_AUTO_DELETE.to_owned(),
+                AUTO_CREATE.to_owned(),
+                Value::Boolean(self.policy.auto_create),
+            ),
+            (
+                AUTO_DELETE.to_owned(),
                 Value::Boolean(self.policy.auto_delete),
             ),
             (
-                ADDRESS_AUTO_DELETE_DELAY.to_owned(),
+                AUTO_DELETE_DELAY.to_owned(),
                 Value::Long(self.policy.auto_delete_delay),
             ),
             (
-                ADDRESS_AUTO_DELETE_MSG_COUNT.to_owned(),
+                AUTO_DELETE_MSG_COUNT.to_owned(),
                 Value::Long(self.policy.auto_delete_message_count),
             ),
         ])
@@ -1384,6 +1388,27 @@ impl QueueManager {
             .as_deref()
             .filter(|f| !f.is_empty())
             .map(|f| fields(vec![("jms-selector".to_owned(), selector(f))]));
+        let source_properties: Vec<(Value, Value)> = java_hash_order(vec![
+            (
+                AUTO_CREATE.to_owned(),
+                Value::Boolean(self.policy.auto_create),
+            ),
+            (
+                AUTO_DELETE.to_owned(),
+                Value::Boolean(self.policy.auto_delete),
+            ),
+            (
+                AUTO_DELETE_DELAY.to_owned(),
+                Value::Long(self.policy.auto_delete_delay),
+            ),
+            (
+                AUTO_DELETE_MSG_COUNT.to_owned(),
+                Value::Long(self.policy.auto_delete_message_count),
+            ),
+        ])
+        .into_iter()
+        .map(|(k, v)| (Value::string(k), v))
+        .collect();
         let attach = Attach {
             name: link_name.clone(),
             handle: 0,
@@ -1404,6 +1429,10 @@ impl QueueManager {
                 (
                     FEDERATION_POLICY_NAME.to_owned(),
                     Value::string(self.policy.name.clone()),
+                ),
+                (
+                    FEDERATED_QUEUE_SOURCE_PROPERTIES.to_owned(),
+                    Value::Map(source_properties),
                 ),
             ])),
             ..Default::default()

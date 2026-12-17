@@ -148,6 +148,8 @@ fn json_entries(text: &str) -> std::result::Result<Vec<(String, String)>, String
     Ok(out)
 }
 
+const JSON_CLASS_DISCRIMINATOR_KEY: &str = "_class";
+
 fn json_object(
     surround: &str,
     parent: &str,
@@ -157,26 +159,47 @@ fn json_object(
     let Json::Object(members) = object else {
         return Ok(());
     };
-    for (name, value) in members {
-        let wrap = name.contains('.')
-            && !name.starts_with("key.")
-            && !(name.starts_with(surround) && name.ends_with(surround));
-        let key = if wrap {
-            format!("{parent}{surround}{name}{surround}")
-        } else {
-            format!("{parent}{name}")
-        };
-        let text = |v: &Json| match v {
+    let text = |v: &Json| match v {
+        Json::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    if let Some((_, value)) = members
+        .iter()
+        .find(|(k, _)| k == JSON_CLASS_DISCRIMINATOR_KEY)
+    {
+        let discriminator_key = parent.strip_suffix('.').unwrap_or(parent).to_owned();
+        let class_name = match value {
             Json::String(s) => s.clone(),
+            Json::Null => return Err("JSON value type not supported: NULL".to_owned()),
             v => v.to_string(),
         };
-        match value {
-            Json::Object(_) => json_object(surround, &format!("{key}."), value, out)?,
-            Json::Array(items) => {
-                out.push((key, items.iter().map(text).collect::<Vec<_>>().join(",")))
+        out.push((discriminator_key, class_name));
+    }
+    for parse_objects in [false, true] {
+        for (name, value) in members {
+            if name == JSON_CLASS_DISCRIMINATOR_KEY {
+                continue;
             }
-            Json::Null => return Err("JSON value type not supported: NULL".to_owned()),
-            v => out.push((key, text(v))),
+            let is_object = matches!(value, Json::Object(_));
+            if is_object != parse_objects {
+                continue;
+            }
+            let wrap = name.contains('.')
+                && !name.starts_with("key.")
+                && !(name.starts_with(surround) && name.ends_with(surround));
+            let key = if wrap {
+                format!("{parent}{surround}{name}{surround}")
+            } else {
+                format!("{parent}{name}")
+            };
+            match value {
+                Json::Object(_) => json_object(surround, &format!("{key}."), value, out)?,
+                Json::Array(items) => {
+                    out.push((key, items.iter().map(text).collect::<Vec<_>>().join(",")))
+                }
+                Json::Null => return Err("JSON value type not supported: NULL".to_owned()),
+                v => out.push((key, text(v))),
+            }
         }
     }
     Ok(())
@@ -925,12 +948,40 @@ mod tests {
             e,
             [
                 ("key.surround", "'"),
-                ("a.'b.c'.d", "1,x,true"),
-                ("a.'e.f'", "1.5"),
                 ("g", "false"),
+                ("a.'e.f'", "1.5"),
+                ("a.'b.c'.d", "1,x,true"),
             ]
         );
         assert!(json_entries(r#"{"a": null}"#).is_err());
+    }
+
+    #[test]
+    fn json_class_discriminator_and_scalars_first() {
+        let e = json_entries(
+            r#"{
+                "storeConfiguration": {
+                    "nested": {"x": 1},
+                    "messageTableName": "MESSAGES",
+                    "_class": "org.apache.activemq.artemis.core.config.storage.DatabaseStorageConfiguration.class"
+                },
+                "name": "broker-1"
+            }"#,
+        )
+        .unwrap();
+        let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            e,
+            [
+                ("name", "broker-1"),
+                (
+                    "storeConfiguration",
+                    "org.apache.activemq.artemis.core.config.storage.DatabaseStorageConfiguration.class",
+                ),
+                ("storeConfiguration.messageTableName", "MESSAGES"),
+                ("storeConfiguration.nested.x", "1"),
+            ]
+        );
     }
 
     #[test]

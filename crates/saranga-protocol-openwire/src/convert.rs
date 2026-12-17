@@ -86,14 +86,9 @@ pub fn to_core_type(data_type: u8) -> R<u8> {
     })
 }
 
-/// The most a compressed body may inflate to: 100 MiB, ActiveMQ's default
-/// `maxFrameSize`. A few kilobytes of deflated zeros would otherwise take
-/// the broker's memory.
-pub const MAX_INFLATED_BODY: usize = 100 * 1024 * 1024;
-
-/// `InflaterInputStream` over everything, up to [`MAX_INFLATED_BODY`].
-fn inflate(data: &[u8]) -> R<Vec<u8>> {
-    inflate_at_most(data, MAX_INFLATED_BODY, true)
+/// `InflaterInputStream` over everything, up to `max_inflated_message_data_size`.
+fn inflate(data: &[u8], max_inflated_message_data_size: usize) -> R<Vec<u8>> {
+    inflate_at_most(data, max_inflated_message_data_size, true)
 }
 
 /// Inflates `data` to at most `limit` bytes. Past it, the rest is an error
@@ -101,12 +96,12 @@ fn inflate(data: &[u8]) -> R<Vec<u8>> {
 fn inflate_at_most(data: &[u8], limit: usize, refuse: bool) -> R<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::ZlibDecoder::new(data)
-        .take(limit as u64 + u64::from(refuse))
+        .take((limit as u64).saturating_add(u64::from(refuse)))
         .read_to_end(&mut out)
         .map_err(|e| err(e.to_string()))?;
     if out.len() > limit {
         return Err(err(format!(
-            "compressed body inflates to more than {MAX_INFLATED_BODY} bytes"
+            "compressed body inflates to more than {limit} bytes"
         )));
     }
     Ok(out)
@@ -266,7 +261,12 @@ pub fn parse_message_id(key: &str) -> R<MessageId> {
 
 /// `inbound`: the Core message for a message an OpenWire producer sent.
 /// The address and routing are the caller's.
-pub fn inbound(msg: &Message, wf: &mut WireFormat, now: i64) -> R<CoreMessage> {
+pub fn inbound(
+    msg: &Message,
+    wf: &mut WireFormat,
+    now: i64,
+    max_inflated_message_data_size: usize,
+) -> R<CoreMessage> {
     let mut core = CoreMessage::default();
     if let Some(t) = &msg.type_ {
         put_string(&mut core, JMS_TYPE_PROPERTY, t);
@@ -297,7 +297,7 @@ pub fn inbound(msg: &Message, wf: &mut WireFormat, now: i64) -> R<CoreMessage> {
             match core_type {
                 message_type::TEXT => {
                     let data = if compressed {
-                        inflate(contents)?
+                        inflate(contents, max_inflated_message_data_size)?
                     } else {
                         contents.clone()
                     };
@@ -306,7 +306,7 @@ pub fn inbound(msg: &Message, wf: &mut WireFormat, now: i64) -> R<CoreMessage> {
                 }
                 message_type::MAP => {
                     let data = if compressed {
-                        inflate(contents)?
+                        inflate(contents, max_inflated_message_data_size)?
                     } else {
                         contents.clone()
                     };
@@ -328,7 +328,7 @@ pub fn inbound(msg: &Message, wf: &mut WireFormat, now: i64) -> R<CoreMessage> {
                 }
                 message_type::OBJECT => {
                     let data = if compressed {
-                        inflate(contents)?
+                        inflate(contents, max_inflated_message_data_size)?
                     } else {
                         contents.clone()
                     };
@@ -336,15 +336,15 @@ pub fn inbound(msg: &Message, wf: &mut WireFormat, now: i64) -> R<CoreMessage> {
                 }
                 message_type::STREAM => {
                     let data = if compressed {
-                        inflate(contents)?
+                        inflate(contents, max_inflated_message_data_size)?
                     } else {
                         contents.clone()
                     };
-                    write_stream(&data, &mut body)?;
+                    write_stream(&data, compressed, max_inflated_message_data_size, &mut body)?;
                 }
                 message_type::BYTES => {
                     let data = if compressed {
-                        inflate_bytes_message(contents)?
+                        inflate_bytes_message(contents, max_inflated_message_data_size)?
                     } else {
                         contents.clone()
                     };
@@ -352,7 +352,7 @@ pub fn inbound(msg: &Message, wf: &mut WireFormat, now: i64) -> R<CoreMessage> {
                 }
                 _ => {
                     let data = if compressed {
-                        inflate(contents)?
+                        inflate(contents, max_inflated_message_data_size)?
                     } else {
                         contents.clone()
                     };
@@ -484,7 +484,7 @@ fn java_class(v: &Primitive) -> &'static str {
 
 /// `writeCompressedBytesType`: an int of the uncompressed length, then
 /// the compressed bytes.
-fn inflate_bytes_message(contents: &[u8]) -> R<Vec<u8>> {
+fn inflate_bytes_message(contents: &[u8], max_inflated_message_data_size: usize) -> R<Vec<u8>> {
     if contents.len() < 4 {
         return Err(err("java.io.EOFException"));
     }
@@ -493,18 +493,57 @@ fn inflate_bytes_message(contents: &[u8]) -> R<Vec<u8>> {
         return Err(err("java.lang.NegativeArraySizeException"));
     }
     let length = length as usize;
-    if length > MAX_INFLATED_BODY {
+    if length > max_inflated_message_data_size {
         return Err(err(format!(
-            "compressed body declares {length} bytes, more than {MAX_INFLATED_BODY}"
+            "compressed body declares {length} bytes, more than {max_inflated_message_data_size}"
         )));
     }
     // What the body holds, up to the length it declares; memory grows with
     // what is inflated, not with the length declared.
-    inflate_at_most(&contents[4..], length, false)
+    let inflated = inflate_at_most(&contents[4..], length, false)?;
+    if inflated.len() != length {
+        return Err(err(
+            "Indicated decompressed size does not match inflated result",
+        ));
+    }
+    Ok(inflated)
+}
+
+/// `validateSizeEncoding`: validates a size prefix in a STREAM message body
+/// against the remaining buffer and `max_inflated_message_data_size`.
+fn validate_stream_size(
+    encoded_size: i32,
+    remaining: usize,
+    compressed: bool,
+    max_inflated_message_data_size: usize,
+) -> R<usize> {
+    if encoded_size < 0 {
+        return Err(err("Encoded data size cannot be negative"));
+    }
+    let size = encoded_size as usize;
+    if !compressed && size > remaining {
+        return Err(err(format!(
+            "Encoded data size[{size}] cannot be greater than the transmitted bytes[{remaining}]"
+        )));
+    }
+    if size > max_inflated_message_data_size {
+        return Err(err(format!(
+            "Encoded data size[{size}] of compressed data cannot be greater than the max inflated data size[{max_inflated_message_data_size}]"
+        )));
+    }
+    if size > remaining {
+        return Err(err("java.io.EOFException"));
+    }
+    Ok(size)
 }
 
 /// `writeStreamType`: OpenWire stream items as Core's.
-fn write_stream(data: &[u8], body: &mut Writer) -> R<()> {
+fn write_stream(
+    data: &[u8],
+    compressed: bool,
+    max_inflated_message_data_size: usize,
+    body: &mut Writer,
+) -> R<()> {
     let mut input = Input::new(data);
     let eof = |_| err("java.io.EOFException");
     while input.position() < data.len() {
@@ -519,13 +558,14 @@ fn write_stream(data: &[u8], body: &mut Writer) -> R<()> {
             }
             p::BYTE_ARRAY_TYPE => {
                 let len = input.i32().map_err(eof)?;
-                if len < 0 {
-                    return Err(err("java.lang.NegativeArraySizeException"));
-                }
-                // An array longer than what is left of the body is refused:
-                // it would be padded with zeros to whatever it declares.
-                let bytes = input.take(len as usize).map_err(eof)?;
-                body.u8(dc::BYTES).i32(len).bytes(bytes);
+                let len = validate_stream_size(
+                    len,
+                    data.len() - input.position(),
+                    compressed,
+                    max_inflated_message_data_size,
+                )?;
+                let bytes = input.take(len).map_err(eof)?;
+                body.u8(dc::BYTES).i32(len as i32).bytes(bytes);
             }
             p::CHAR_TYPE => {
                 let v = input.i16().map_err(eof)?;
@@ -557,9 +597,17 @@ fn write_stream(data: &[u8], body: &mut Writer) -> R<()> {
                     .nullable_string(Some(&JString::from(s.as_str())));
             }
             p::BIG_STRING_TYPE => {
-                let s = p::read_utf8(&mut input)?;
+                let len = input.i32().map_err(eof)?;
+                let len = validate_stream_size(
+                    len,
+                    data.len() - input.position(),
+                    compressed,
+                    max_inflated_message_data_size,
+                )?;
+                let bytes = input.take(len).map_err(eof)?;
+                let s = crate::codec::decode_modified_utf8(bytes)?;
                 body.u8(dc::STRING)
-                    .nullable_string(s.as_deref().map(JString::from).as_ref());
+                    .nullable_string(Some(&JString::from(s.as_str())));
             }
             p::NULL => {
                 body.u8(dc::STRING).nullable_string(None);
@@ -1176,29 +1224,55 @@ mod tests {
         let mut data = vec![p::BYTE_ARRAY_TYPE];
         data.extend_from_slice(&16_000_000i32.to_be_bytes());
         let mut body = Writer::new();
-        assert!(write_stream(&data, &mut body).is_err());
+        assert!(write_stream(&data, false, 1024, &mut body).is_err());
+        // Negative size is refused.
+        let mut data = vec![p::BYTE_ARRAY_TYPE];
+        data.extend_from_slice(&(-1i32).to_be_bytes());
+        let mut body = Writer::new();
+        assert!(write_stream(&data, false, 1024, &mut body).is_err());
+        // Exceeding max_inflated_message_data_size is refused.
+        let mut data = vec![p::BYTE_ARRAY_TYPE];
+        data.extend_from_slice(&10i32.to_be_bytes());
+        data.extend_from_slice(&[0u8; 10]);
+        let mut body = Writer::new();
+        assert!(write_stream(&data, true, 5, &mut body).is_err());
+        // BIG_STRING_TYPE size prefix validation.
+        let mut data = vec![p::BIG_STRING_TYPE];
+        data.extend_from_slice(&10i32.to_be_bytes());
+        data.extend_from_slice(b"0123456789");
+        let mut body = Writer::new();
+        assert!(write_stream(&data, true, 5, &mut body).is_err());
+        let mut body = Writer::new();
+        write_stream(&data, true, 10, &mut body).unwrap();
         // One that fits is copied.
         let mut data = vec![p::BYTE_ARRAY_TYPE];
         data.extend_from_slice(&2i32.to_be_bytes());
         data.extend_from_slice(&[7, 8]);
         let mut body = Writer::new();
-        write_stream(&data, &mut body).unwrap();
+        write_stream(&data, false, 1024, &mut body).unwrap();
     }
 
-    /// A compressed bytes body declaring more than the limit is refused;
-    /// one declaring more than it holds gives what it holds.
+    /// A compressed bytes body declaring more than the limit is refused,
+    /// and a mismatch between declared and inflated length is rejected.
     #[test]
-    fn a_compressed_bytes_body_allocates_what_it_inflates_to() {
+    fn a_compressed_bytes_body_checks_limit_and_declared_length() {
         let mut contents = (i32::MAX).to_be_bytes().to_vec();
         contents.extend(deflate(b"abc"));
-        assert!(inflate_bytes_message(&contents).is_err());
-        let mut contents = 1_000_000i32.to_be_bytes().to_vec();
+        assert!(inflate_bytes_message(&contents, 1024).is_err());
+        // Declared length exceeds actual inflated length -> mismatch error.
+        let mut contents = 100i32.to_be_bytes().to_vec();
         contents.extend(deflate(b"abc"));
-        assert_eq!(inflate_bytes_message(&contents).unwrap(), b"abc");
-        // Inflating past its declared length stops there, as Java's does.
-        let mut contents = 2i32.to_be_bytes().to_vec();
+        let err = inflate_bytes_message(&contents, 1024).unwrap_err();
+        assert_eq!(
+            err.0,
+            "Indicated decompressed size does not match inflated result"
+        );
+        // Declared length matches actual inflated length and within limit -> ok.
+        let mut contents = 3i32.to_be_bytes().to_vec();
         contents.extend(deflate(b"abc"));
-        assert_eq!(inflate_bytes_message(&contents).unwrap(), b"ab");
+        assert_eq!(inflate_bytes_message(&contents, 1024).unwrap(), b"abc");
+        // Declared length above limit is rejected.
+        assert!(inflate_bytes_message(&contents, 2).is_err());
     }
 
     /// Inflating past the limit is refused rather than read to the end.
@@ -1207,5 +1281,46 @@ mod tests {
         let zeros = deflate(&[0u8; 4096]);
         assert!(inflate_at_most(&zeros, 1000, true).is_err());
         assert_eq!(inflate_at_most(&zeros, 4096, true).unwrap().len(), 4096);
+    }
+
+    /// `inbound` enforces `max_inflated_message_data_size` across compressed
+    /// message types (TEXT, MAP, OBJECT, STREAM, BYTES, DEFAULT).
+    #[test]
+    fn inbound_enforces_max_inflated_message_data_size() {
+        let mut wf = WireFormat::new(crate::codec::DEFAULT_WIRE_VERSION);
+        let payload = vec![b'a'; 512];
+        // TEXT
+        let mut text_bytes = Vec::new();
+        p::write_utf8(&mut text_bytes, Some(&"a".repeat(512)));
+        let msg = Message {
+            data_type: 28,
+            compressed: true,
+            content: Some(deflate(&text_bytes)),
+            ..Default::default()
+        };
+        assert!(inbound(&msg, &mut wf, 0, 100).is_err());
+        assert!(inbound(&msg, &mut wf, 0, 1024).is_ok());
+
+        // BYTES
+        let mut bytes_content = (payload.len() as i32).to_be_bytes().to_vec();
+        bytes_content.extend(deflate(&payload));
+        let msg = Message {
+            data_type: 24,
+            compressed: true,
+            content: Some(bytes_content),
+            ..Default::default()
+        };
+        assert!(inbound(&msg, &mut wf, 0, 100).is_err());
+        assert!(inbound(&msg, &mut wf, 0, 512).is_ok());
+
+        // OBJECT
+        let msg = Message {
+            data_type: 26,
+            compressed: true,
+            content: Some(deflate(&payload)),
+            ..Default::default()
+        };
+        assert!(inbound(&msg, &mut wf, 0, 100).is_err());
+        assert!(inbound(&msg, &mut wf, 0, 512).is_ok());
     }
 }

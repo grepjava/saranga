@@ -3,10 +3,12 @@
 //! `--json` report and the `--hdr` histogram log.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
+
+use saranga_storage::table::TableOut;
 
 use super::hdr::{Histogram, LogWriter, Recorder};
 
@@ -25,6 +27,7 @@ pub struct ProducerStats {
     pub sent: AtomicI64,
     pub completed: AtomicI64,
     pub not_available: AtomicI64,
+    pub negative_latencies: AtomicI64,
     pub send_completed_latencies: Recorder,
     /// Only for a producer with a target rate.
     pub wait_latencies: Option<Recorder>,
@@ -35,6 +38,7 @@ pub struct ProducerStats {
 #[derive(Debug)]
 pub struct ListenerStats {
     pub received: AtomicI64,
+    pub negative_latencies: AtomicI64,
     pub latencies: Recorder,
     /// Shared by all the listeners of a benchmark: a broken connection.
     pub fatal: Arc<AtomicBool>,
@@ -128,6 +132,8 @@ pub struct LiveStatistics {
     blocked: Option<RateSampler>,
     completed: Option<RateSampler>,
     received: Option<RateSampler>,
+    interval_table: Option<TableOut>,
+    interval_column_sizes: Vec<usize>,
     sample_time: i64,
     json: Option<std::io::BufWriter<std::fs::File>>,
     json_samples: u64,
@@ -194,6 +200,8 @@ impl LiveStatistics {
             blocked,
             completed,
             received,
+            interval_table: None,
+            interval_column_sizes: Vec::new(),
             sample_time: now_ms(),
             json,
             json_samples: 0,
@@ -210,6 +218,21 @@ impl LiveStatistics {
                 .iter()
                 .flatten()
                 .any(|l| l.fatal.load(Ordering::Relaxed))
+    }
+
+    fn negative_latencies(&self) -> i64 {
+        let mut sum: i64 = self
+            .producers
+            .iter()
+            .map(|p| p.negative_latencies.load(Ordering::Relaxed))
+            .sum();
+        if let Some(listeners) = &self.listeners {
+            sum += listeners
+                .iter()
+                .map(|l| l.negative_latencies.load(Ordering::Relaxed))
+                .sum::<i64>();
+        }
+        sum
     }
 
     pub fn sample_metrics(&mut self, warmup: bool) {
@@ -251,38 +274,72 @@ impl LiveStatistics {
     }
 
     /// `outAtInterval` at `ReportInterval.sec`.
+    ///
+    /// Without latencies each interval is a row of one table, which
+    /// [`Self::out_summary`] closes; with them, an interval takes more than
+    /// a row, and is a pair of tables of its own.
     pub fn out_at_interval(
         &mut self,
         warmup: bool,
         out: &mut String,
         include_latencies: bool,
+        ascii: bool,
     ) -> anyhow::Result<()> {
-        // The space after "true" keeps the length of "false".
-        out.push_str("\n--- warmup ");
-        out.push_str(if warmup { "true " } else { "false" });
-        append_rate(out, "\n--- sent:     ", &self.sent);
-        append_rate(out, "\n--- blocked:  ", &self.blocked);
-        append_rate(out, "\n--- completed:", &self.completed);
-        append_rate(out, "\n--- received: ", &self.received);
+        let mut titles = vec!["warmup".to_owned()];
+        let mut rates = vec![warmup.to_string()];
+        add_rate(&mut titles, &mut rates, "sent", &self.sent);
+        add_rate(&mut titles, &mut rates, "blocked", &self.blocked);
+        add_rate(&mut titles, &mut rates, "completed", &self.completed);
+        add_rate(&mut titles, &mut rates, "received", &self.received);
         if include_latencies {
-            out_percentiles(
-                out,
-                "\n--- send delay time:",
+            let mut latencies = Vec::new();
+            add_latencies(
+                &mut latencies,
+                "send delay time",
                 self.wait.as_ref().map(|l| &l.interval),
             );
-            out_percentiles(
-                out,
-                "\n--- send ack time:  ",
+            add_latencies(
+                &mut latencies,
+                "send ack time",
                 self.sent_latencies.as_ref().map(|l| &l.interval),
             );
-            out_percentiles(
-                out,
-                "\n--- transfer time:  ",
+            add_latencies(
+                &mut latencies,
+                "transfer time",
                 self.end_to_end.as_ref().map(|l| &l.interval),
             );
+            out.push('\n');
+            out.push_str(&render_tables(|w| {
+                write_table(w, ascii, &titles, &[rates.clone()])?;
+                write_table(w, ascii, &latency_titles("interval (us)"), &latencies)
+            }));
+        } else {
+            let rendered = render_tables(|w| self.write_interval_row(w, ascii, &titles, &rates));
+            out.push_str(&rendered);
         }
         self.append_json_interval(warmup)?;
         self.append_tagged_hdr(warmup)?;
+        Ok(())
+    }
+
+    fn write_interval_row(
+        &mut self,
+        w: &mut dyn io::Write,
+        ascii: bool,
+        titles: &[String],
+        rates: &[String],
+    ) -> io::Result<()> {
+        if self.interval_table.is_none() {
+            self.interval_column_sizes = titles.iter().map(|t| t.len() + 2).collect();
+            let table = TableOut::new("|", 2, self.interval_column_sizes.clone()).with_ascii(ascii);
+            table.write_top_separator(w)?;
+            table.write_row(w, &align_cells(titles, &self.interval_column_sizes), None)?;
+            table.write_separator(w)?;
+            self.interval_table = Some(table);
+        }
+        if let Some(table) = &self.interval_table {
+            table.write_row(w, &align_cells(rates, &self.interval_column_sizes), None)?;
+        }
         Ok(())
     }
 
@@ -357,46 +414,64 @@ impl LiveStatistics {
     }
 
     /// `outSummary`.
-    pub fn out_summary(&mut self, out: &mut String) -> anyhow::Result<()> {
+    pub fn out_summary(&mut self, out: &mut String, ascii: bool) -> anyhow::Result<()> {
+        if let Some(closing) = self.interval_table.take() {
+            out.push_str(&render_tables(|w| closing.write_bottom_separator(w)));
+            out.push('\n');
+        }
         out.push_str("\n--- SUMMARY");
         let failed = self.any_fatal_error();
-        out.push_str("\n--- result:         ");
-        out.push_str(if failed {
-            "        fail"
-        } else {
-            "     success"
-        });
-        for (label, r) in [
-            ("\n--- total sent:     ", &self.sent),
-            ("\n--- total blocked:  ", &self.blocked),
-            ("\n--- total completed:", &self.completed),
-            ("\n--- total received: ", &self.received),
-        ] {
-            if let Some(r) = r {
-                out.push_str(label);
-                out.push_str(&pad(r.last_sample.to_string(), 12));
-            }
-        }
-        out_percentiles(
+        let _ = writeln!(
             out,
-            "\n--- aggregated delay send time:",
+            "\n--- result: {}",
+            if failed { "fail" } else { "success" }
+        );
+        let negative_latencies = self.negative_latencies();
+        if negative_latencies > 0 {
+            let _ = writeln!(
+                out,
+                "--- WARNING: {negative_latencies} negative latencies were not recorded, so the latency results are not valid: a clock stepped back, the clocks of two hosts differ, or messages were sent by another process"
+            );
+        }
+
+        let mut totals = Vec::new();
+        add_total(&mut totals, "sent", &self.sent);
+        add_total(&mut totals, "blocked", &self.blocked);
+        add_total(&mut totals, "completed", &self.completed);
+        add_total(&mut totals, "received", &self.received);
+
+        let mut latencies = Vec::new();
+        add_latencies(
+            &mut latencies,
+            "delay send time",
             self.wait.as_ref().map(|l| &l.accumulated),
         );
-        out_percentiles(
-            out,
-            "\n--- aggregated send time:      ",
+        add_latencies(
+            &mut latencies,
+            "send time",
             self.sent_latencies.as_ref().map(|l| &l.accumulated),
         );
-        out_percentiles(
-            out,
-            "\n--- aggregated transfer time:  ",
+        add_latencies(
+            &mut latencies,
+            "transfer time",
             self.end_to_end.as_ref().map(|l| &l.accumulated),
         );
+
+        let total_titles = vec!["total".to_owned(), "messages".to_owned()];
+        let latency_header = latency_titles("aggregated (us)");
+        out.push_str(&render_tables(|w| {
+            write_table(w, ascii, &total_titles, &totals)?;
+            write_table(w, ascii, &latency_header, &latencies)
+        }));
+
         if self.json.is_some() {
             let mut j = JsonObject::default();
             j.string("sampleType", "summary");
             j.raw("time", &self.sample_time.to_string());
             j.string("result", if failed { "fail" } else { "success" });
+            if negative_latencies > 0 {
+                j.raw("negativeLatencies", &negative_latencies.to_string());
+            }
             for (name, r) in [
                 ("totalSent", &self.sent),
                 ("totalBlocked", &self.blocked),
@@ -439,34 +514,97 @@ impl LiveStatistics {
     }
 }
 
-/// `appendRateOf`: ` <metric> <rate, 8 wide> msg/sec`.
-fn append_rate(out: &mut String, metric: &str, sampler: &Option<RateSampler>) {
+fn add_rate(
+    titles: &mut Vec<String>,
+    rates: &mut Vec<String>,
+    metric: &str,
+    sampler: &Option<RateSampler>,
+) {
     if let Some(s) = sampler {
-        let _ = write!(
-            out,
-            " {metric} {} msg/sec",
-            pad(s.report_rate(SEC_NS).to_string(), 8)
-        );
+        titles.push(format!("{metric} msg/sec"));
+        rates.push(s.report_rate(SEC_NS).to_string());
     }
 }
 
-/// `outPercentiles`.
-fn out_percentiles(out: &mut String, metric: &str, h: Option<&Histogram>) {
-    let Some(h) = h else {
-        return;
-    };
-    let f = |v: f64| pad(decimal2(v), 9);
-    let _ = write!(
-        out,
-        " {metric} mean: {} us - 50.00%: {} us - 90.00%: {} us - 99.00%: {} us - 99.90%: {} us - 99.99%: {} us - max:    {} us",
-        f(h.mean()),
-        f(h.value_at_percentile(50.0) as f64),
-        f(h.value_at_percentile(90.0) as f64),
-        f(h.value_at_percentile(99.0) as f64),
-        f(h.value_at_percentile(99.9) as f64),
-        f(h.value_at_percentile(99.99) as f64),
-        f(h.max_value() as f64),
-    );
+fn add_total(rows: &mut Vec<Vec<String>>, metric: &str, sampler: &Option<RateSampler>) {
+    if let Some(s) = sampler {
+        rows.push(vec![metric.to_owned(), s.last_sample.to_string()]);
+    }
+}
+
+fn add_latencies(rows: &mut Vec<Vec<String>>, metric: &str, h: Option<&Histogram>) {
+    if let Some(h) = h {
+        rows.push(vec![
+            metric.to_owned(),
+            decimal2(h.mean()),
+            decimal2(h.value_at_percentile(50.0) as f64),
+            decimal2(h.value_at_percentile(90.0) as f64),
+            decimal2(h.value_at_percentile(99.0) as f64),
+            decimal2(h.value_at_percentile(99.9) as f64),
+            decimal2(h.value_at_percentile(99.99) as f64),
+            decimal2(h.max_value() as f64),
+        ]);
+    }
+}
+
+fn latency_titles(title: &str) -> Vec<String> {
+    vec![
+        title.to_owned(),
+        "mean".to_owned(),
+        "50.00%".to_owned(),
+        "90.00%".to_owned(),
+        "99.00%".to_owned(),
+        "99.90%".to_owned(),
+        "99.99%".to_owned(),
+        "max".to_owned(),
+    ]
+}
+
+fn render_tables(f: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> String {
+    let mut buf = Vec::new();
+    let _ = f(&mut buf);
+    String::from_utf8(buf)
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned()
+}
+
+fn write_table(
+    w: &mut dyn io::Write,
+    ascii: bool,
+    titles: &[String],
+    rows: &[Vec<String>],
+) -> io::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut column_sizes: Vec<usize> = titles.iter().map(|t| t.len() + 2).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            column_sizes[i] = column_sizes[i].max(cell.len() + 2);
+        }
+    }
+    let table = TableOut::new("|", 2, column_sizes.clone()).with_ascii(ascii);
+    table.write_top_separator(w)?;
+    table.write_row(w, &align_cells(titles, &column_sizes), None)?;
+    table.write_separator(w)?;
+    for row in rows {
+        table.write_row(w, &align_cells(row, &column_sizes), None)?;
+    }
+    table.write_bottom_separator(w)
+}
+
+// The first column holds names, on the left, and the others numbers, on the right.
+fn align_cells(cells: &[String], column_sizes: &[usize]) -> Vec<String> {
+    let mut aligned = Vec::with_capacity(cells.len());
+    if let Some(first) = cells.first() {
+        aligned.push(format!(" {first}"));
+    }
+    for (i, cell) in cells.iter().enumerate().skip(1) {
+        let pad = column_sizes[i].saturating_sub(cell.len() + 1);
+        aligned.push(format!("{}{cell} ", " ".repeat(pad)));
+    }
+    aligned
 }
 
 /// `addPercentiles`: the mean as text, the percentiles as numbers.
@@ -488,11 +626,6 @@ fn add_percentiles(j: &mut JsonObject, metric: &str, h: Option<&Histogram>) {
     p.raw("max", &h.max_value().to_string());
     p.raw("count", &h.total_count().to_string());
     j.raw(metric, &p.finish());
-}
-
-/// `PaddingDecimalFormat`: spaces before, up to `width`.
-fn pad(s: String, width: usize) -> String {
-    format!("{s:>width$}")
 }
 
 /// `DecimalFormat("0.00")`: two decimals, half even on the exact value.
@@ -538,14 +671,13 @@ impl JsonObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use saranga_storage::table::{BOX_BOTTOM_LEFT, BOX_TOP_LEFT, BOX_VERTICAL};
 
     #[test]
     fn formats() {
         assert_eq!(decimal2(0.125), "0.12");
         assert_eq!(decimal2(0.375), "0.38");
         assert_eq!(decimal2(12.0), "12.00");
-        assert_eq!(pad("12".into(), 8), "      12");
-        assert_eq!(pad("123456789".into(), 8), "123456789");
         let mut j = JsonObject::default();
         j.string("a", "b");
         j.raw("c", "1");
@@ -553,7 +685,58 @@ mod tests {
     }
 
     #[test]
-    fn interval_report() {
+    fn summary_tables_unicode_and_ascii() {
+        let mut s = LiveStatistics::new(None, None, Vec::new(), Some(Vec::new())).unwrap();
+        s.sample_metrics(false);
+        let mut out = String::new();
+        s.out_summary(&mut out, false).unwrap();
+        assert!(out.contains("--- SUMMARY"), "{out}");
+        assert!(out.contains("--- result: success"), "{out}");
+        assert!(out.contains(BOX_TOP_LEFT), "{out}");
+        assert!(out.contains(&format!("{BOX_VERTICAL} received ")), "{out}");
+        assert!(
+            out.contains(&format!("{BOX_VERTICAL} transfer time ")),
+            "{out}"
+        );
+        assert!(!out.contains("send time"), "{out}");
+        s.close().unwrap();
+
+        let mut s = LiveStatistics::new(None, None, Vec::new(), Some(Vec::new())).unwrap();
+        s.sample_metrics(false);
+        let mut out = String::new();
+        s.out_summary(&mut out, true).unwrap();
+        assert!(out.contains("| received "), "{out}");
+        assert!(out.contains("| transfer time "), "{out}");
+        assert!(!out.contains(BOX_VERTICAL), "{out}");
+        s.close().unwrap();
+    }
+
+    #[test]
+    fn intervals_are_rows_of_one_table() {
+        let mut s = LiveStatistics::new(None, None, Vec::new(), Some(Vec::new())).unwrap();
+        s.sample_metrics(true);
+        let mut first = String::new();
+        s.out_at_interval(true, &mut first, false, false).unwrap();
+        assert_eq!(first.matches(BOX_TOP_LEFT).count(), 1, "{first}");
+        assert!(first.contains("received msg/sec"), "{first}");
+        assert!(first.contains(" true "), "{first}");
+
+        s.sample_metrics(false);
+        let mut second = String::new();
+        s.out_at_interval(false, &mut second, false, false).unwrap();
+        assert!(!second.contains(BOX_TOP_LEFT), "{second}");
+        assert!(!second.contains("received msg/sec"), "{second}");
+        assert!(second.contains(" false "), "{second}");
+        assert_eq!(second.lines().count(), 1, "{second}");
+
+        let mut summary = String::new();
+        s.out_summary(&mut summary, false).unwrap();
+        assert!(summary.starts_with(BOX_BOTTOM_LEFT), "{summary}");
+        s.close().unwrap();
+    }
+
+    #[test]
+    fn interval_with_latencies_is_own_tables() {
         let p = Arc::new(ProducerStats::default());
         let mut s = LiveStatistics::new(None, None, vec![p.clone()], None).unwrap();
         p.sent.store(10, Ordering::Relaxed);
@@ -561,20 +744,39 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         s.sample_metrics(false);
         let mut out = String::new();
-        s.out_at_interval(false, &mut out, true).unwrap();
-        let lines: Vec<&str> = out.split('\n').collect();
-        assert_eq!(lines[0], "");
-        assert_eq!(lines[1], "--- warmup false ");
-        assert!(lines[2].starts_with("--- sent:      "));
-        assert!(lines[2].ends_with(" msg/sec "));
-        assert_eq!(
-            lines[5],
-            "--- send ack time:   mean:    100.00 us - 50.00%:    100.00 us - 90.00%:    100.00 us - 99.00%:    100.00 us - 99.90%:    100.00 us - 99.99%:    100.00 us - max:       100.00 us"
+        s.out_at_interval(false, &mut out, true, false).unwrap();
+        assert_eq!(out.matches(BOX_TOP_LEFT).count(), 2, "{out}");
+        assert_eq!(out.matches(BOX_BOTTOM_LEFT).count(), 2, "{out}");
+        assert!(out.contains("sent msg/sec"), "{out}");
+        assert!(
+            out.contains(&format!("{BOX_VERTICAL} send ack time ")),
+            "{out}"
         );
+        assert!(out.contains("100.00"), "{out}");
+
+        let mut summary = String::new();
+        s.out_summary(&mut summary, false).unwrap();
+        assert!(summary.starts_with("\n--- SUMMARY"), "{summary}");
+        s.close().unwrap();
+    }
+
+    #[test]
+    fn negative_latencies_warning_and_json_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("report.json");
+        let p = Arc::new(ProducerStats::default());
+        p.negative_latencies.store(3, Ordering::Relaxed);
+        let mut s =
+            LiveStatistics::new(Some(json_path.to_str().unwrap()), None, vec![p], None).unwrap();
+        s.sample_metrics(false);
         let mut out = String::new();
-        s.out_summary(&mut out).unwrap();
-        assert!(out.starts_with(
-            "\n--- SUMMARY\n--- result:              success\n--- total sent:               10"
-        ));
+        s.out_summary(&mut out, true).unwrap();
+        s.close().unwrap();
+        assert!(
+            out.contains("--- WARNING: 3 negative latencies were not recorded"),
+            "{out}"
+        );
+        let json = std::fs::read_to_string(&json_path).unwrap();
+        assert!(json.contains("\"negativeLatencies\":3"), "{json}");
     }
 }

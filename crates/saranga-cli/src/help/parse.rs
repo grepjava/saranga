@@ -973,20 +973,22 @@ mod tests {
                 (Some(e), Some(g)) => (e, g),
                 _ => (expected.to_owned(), got),
             };
-            // Saranga may suggest options of its own (`run --etc`).
+            // Saranga may suggest options of its own (`run --etc`) or options
+            // added in Artemis 2.58 (`--ascii`) absent from the 2.57 golden.
             let suggests = |s: &str, names: &[&str]| {
                 s.split_once("  ?  ")
                     .is_some_and(|(_, x)| names.iter().any(|n| x.contains(n)))
             };
-            let (expected, got) = if suggests(&got, &["--config", "--etc", "--bind", "-D"]) {
-                let message = |s: &str| {
-                    s.split_once("  ?  ")
-                        .map_or(s.to_owned(), |(m, _)| m.to_owned())
+            let (expected, got) =
+                if suggests(&got, &["--config", "--etc", "--bind", "-D", "--ascii"]) {
+                    let message = |s: &str| {
+                        s.split_once("  ?  ")
+                            .map_or(s.to_owned(), |(m, _)| m.to_owned())
+                    };
+                    (message(&expected), message(&got))
+                } else {
+                    (expected, got)
                 };
-                (message(&expected), message(&got))
-            } else {
-                (expected, got)
-            };
             checked += 1;
             if got != expected {
                 failures.push(format!(

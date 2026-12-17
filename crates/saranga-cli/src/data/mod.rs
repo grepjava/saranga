@@ -57,6 +57,9 @@ pub struct PrintArgs {
     /// Do not print data from the messages journal.
     #[arg(long)]
     skip_journal: bool,
+    /// Use ASCII table output style
+    #[arg(long)]
+    ascii: bool,
 }
 
 pub async fn run(cmd: DataCommand) -> anyhow::Result<()> {
@@ -127,7 +130,7 @@ fn print(a: &PrintArgs) -> anyhow::Result<()> {
     if let Some(store) = a.dirs.unchecked()?.database() {
         saranga_protocol_amqp::describe::register();
         let tables = saranga_server::storage::read_tables(&store)?;
-        database::print(&mut out, &tables, a.safe)?;
+        database::print(&mut out, &tables, a.safe, a.ascii)?;
         return out.into_inner().map_err(|e| e.into_error())?.finish();
     }
     let d = parameter_dirs(&a.dirs)?;
@@ -136,6 +139,7 @@ fn print(a: &PrintArgs) -> anyhow::Result<()> {
         reclaimed: a.reclaimed,
         skip_bindings: a.skip_bindings,
         skip_journal: a.skip_journal,
+        ascii: a.ascii,
         max_pages: u32::try_from(a.max_pages).ok(),
         print_pages: Some(saranga_paging::print::print_pages),
     };

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use saranga_buffer::{PropertyValue, Reader};
+use saranga_buffer::{PropertyValue, Reader, SimpleString};
 use saranga_core_protocol::ErrorType;
 use saranga_message::{CoreMessage, message_type};
 use saranga_security::Authenticated;
@@ -338,6 +338,8 @@ pub struct Shared {
 struct MqttSink {
     shared: Arc<Shared>,
     consumer_id: i64,
+    /// The subscription queue's name, used as the correlation key component.
+    queue_name: SimpleString,
     /// The subscription's queue, prompted once the connection drains.
     queue: OnceLock<WeakQueue>,
 }
@@ -352,7 +354,12 @@ impl DeliverySink for MqttSink {
         if self.shared.closed.load(Ordering::SeqCst) {
             return 0;
         }
-        if let Err(e) = publish_to_client(&self.shared, message.delivery_core(), self.consumer_id) {
+        if let Err(e) = publish_to_client(
+            &self.shared,
+            message.delivery_core(),
+            self.consumer_id,
+            &self.queue_name,
+        ) {
             tracing::warn!(
                 "AMQ832000: Unable to send message to MQTT client {}: {}: {e}",
                 self.shared.client_id,
@@ -516,7 +523,12 @@ fn ask_reclaim(shared: &Shared, s: &mut crate::state::SessionState) {
 }
 
 /// `MQTTPublishManager.publishToClient`.
-fn publish_to_client(shared: &Shared, message: &CoreMessage, consumer: i64) -> Result<(), String> {
+fn publish_to_client(
+    shared: &Shared,
+    message: &CoreMessage,
+    consumer: i64,
+    queue_name: &SimpleString,
+) -> Result<(), String> {
     let qos = delivery_qos(shared, message, consumer);
     match qos {
         0 => {
@@ -533,7 +545,7 @@ fn publish_to_client(shared: &Shared, message: &CoreMessage, consumer: i64) -> R
             let broker = shared.manager.broker().ok_or("broker stopped")?;
             let key = CorrelationKey {
                 message_id: message.message_id,
-                address: message.address.clone().unwrap_or_default(),
+                queue_name: queue_name.clone(),
             };
             let correlations = &shared.manager.correlations;
             let mut pending = None;
@@ -667,13 +679,7 @@ fn publish_after(
         // The lock is held across the alias decision and the size check, so a
         // discarded message's alias is never left in the state.
         let mut s = lock(&shared.state);
-        properties = match publish_properties(&s, message, &topic) {
-            Ok(p) => p,
-            Err(e) => {
-                drop(s);
-                return undeliverable(shared, wait, packet_id, qos, message, &e);
-            }
-        };
+        properties = publish_properties(&s, message, &topic);
         if !is_retain && bool_value(message.properties.get_str(util::MQTT_MESSAGE_RETAIN_KEY)) {
             // Retain As Published belongs to the subscription that delivered
             // this message, found by its consumer, not by the topic (a
@@ -841,12 +847,140 @@ fn encoded_publish_size(topic: &str, qos: i32, properties: &Properties, payload:
     1 + util::variable_byte_integer_size(remaining) + remaining
 }
 
+/// Strict integer conversion matching `TypedProperties.getIntProperty`.
+fn strict_int_value(v: &PropertyValue) -> Option<i32> {
+    match v {
+        PropertyValue::Int(i) => Some(*i),
+        PropertyValue::Byte(b) => Some(i32::from(*b)),
+        PropertyValue::Short(s) => Some(i32::from(*s)),
+        PropertyValue::String(s) => saranga_storage::java::simple_string(s).parse::<i32>().ok(),
+        _ => None,
+    }
+}
+
+/// String conversion matching `TypedProperties.getStringProperty` (bytes and
+/// null are not convertible to a string).
+fn user_property_string_value(v: &PropertyValue) -> Option<String> {
+    match v {
+        PropertyValue::String(s) => Some(saranga_storage::java::simple_string(s)),
+        PropertyValue::Bool(b) => Some(b.to_string()),
+        PropertyValue::Byte(b) => Some(b.to_string()),
+        PropertyValue::Short(s) => Some(s.to_string()),
+        PropertyValue::Int(i) => Some(i.to_string()),
+        PropertyValue::Long(l) => Some(l.to_string()),
+        PropertyValue::Float(f) => Some(f.to_string()),
+        PropertyValue::Double(d) => Some(d.to_string()),
+        PropertyValue::Char(c) => Some(String::from_utf16_lossy(&[*c])),
+        PropertyValue::Bytes(_) | PropertyValue::Null => None,
+    }
+}
+
+/// Best-effort reconstruction of MQTT 5 user properties from core message
+/// properties (`MQTTPublishManager.getUserProperties`). Malformed entries are
+/// logged and skipped so a message is never dropped because of bad properties.
+fn user_properties(s: &SessionState, message: &CoreMessage) -> Vec<(String, String)> {
+    let client_id = s.client_id();
+    let encoded_count = match message
+        .properties
+        .get_str(util::MQTT_USER_PROPERTY_EXISTS_KEY)
+        .and_then(strict_int_value)
+    {
+        None => {
+            tracing::warn!(
+                "AMQ834025: Discarding all MQTT user properties on message {} for client {} because {} is absent or not an integer.",
+                message.message_id,
+                client_id,
+                util::MQTT_USER_PROPERTY_EXISTS_KEY
+            );
+            return Vec::new();
+        }
+        Some(n) if n < 0 => {
+            tracing::warn!(
+                "AMQ834026: Discarding all MQTT user properties on message {} for client {} because {} is negative ({n}).",
+                message.message_id,
+                client_id,
+                util::MQTT_USER_PROPERTY_EXISTS_KEY
+            );
+            return Vec::new();
+        }
+        Some(n) => n,
+    };
+
+    let mut ordered: std::collections::BTreeMap<i32, (String, String)> =
+        std::collections::BTreeMap::new();
+    let mut inspected_count = 0i32;
+
+    for (raw_name, value) in message.properties.entries() {
+        let prop_name = saranga_storage::java::simple_string(raw_name);
+        let Some(rest) = prop_name.strip_prefix(util::MQTT_USER_PROPERTY_KEY_PREFIX) else {
+            continue;
+        };
+        inspected_count += 1;
+
+        let (pos_str, key_opt) = match rest.split_once('.') {
+            Some((p, k)) => (p, Some(k)),
+            None => (rest, None),
+        };
+        let Ok(position) = pos_str.parse::<i32>() else {
+            tracing::warn!(
+                "AMQ834018: Skipping MQTT user property {prop_name} on message {} for client {client_id} because its position is not an integer.",
+                message.message_id
+            );
+            continue;
+        };
+        if position < 0 {
+            tracing::warn!(
+                "AMQ834019: Skipping MQTT user property {prop_name} on message {} for client {client_id} because its position ({position}) is negative.",
+                message.message_id
+            );
+            continue;
+        }
+        let Some(key) = key_opt else {
+            tracing::warn!(
+                "AMQ834020: Skipping MQTT user property {prop_name} on message {} for client {client_id} because it has no key.",
+                message.message_id
+            );
+            continue;
+        };
+        let Some(val) = user_property_string_value(value) else {
+            tracing::warn!(
+                "AMQ834021: Skipping MQTT user property {prop_name} on message {} for client {client_id} because its value is not a string.",
+                message.message_id
+            );
+            continue;
+        };
+        if let Some((replaced_key, _)) = ordered.insert(position, (key.to_owned(), val)) {
+            tracing::warn!(
+                "AMQ834022: MQTT user property {prop_name} on message {} for client {client_id} replaced the user property with key {replaced_key} previously found at position {position}.",
+                message.message_id
+            );
+        }
+    }
+
+    let cap = encoded_count as usize;
+    if ordered.len() > cap {
+        tracing::warn!(
+            "AMQ834024: Found {} MQTT user properties on message {} for client {client_id}, but {} is {encoded_count}; discarding the surplus from the end.",
+            ordered.len(),
+            message.message_id,
+            util::MQTT_USER_PROPERTY_EXISTS_KEY
+        );
+        while ordered.len() > cap {
+            ordered.pop_last();
+        }
+    } else if inspected_count != encoded_count {
+        tracing::warn!(
+            "AMQ834023: Found {inspected_count} MQTT user properties on message {} for client {client_id}, but {} is {encoded_count}.",
+            message.message_id,
+            util::MQTT_USER_PROPERTY_EXISTS_KEY
+        );
+    }
+
+    ordered.into_values().collect()
+}
+
 /// `getPublishProperties`.
-fn publish_properties(
-    s: &SessionState,
-    message: &CoreMessage,
-    topic: &str,
-) -> Result<Properties, String> {
+fn publish_properties(s: &SessionState, message: &CoreMessage, topic: &str) -> Properties {
     let get = |k: &str| message.properties.get_str(k);
     let mut props = Properties::default();
     if let Some(v) = get(util::MQTT_PAYLOAD_FORMAT_INDICATOR_KEY) {
@@ -858,27 +992,8 @@ fn publish_properties(
     if let Some(PropertyValue::Bytes(b)) = get(util::MQTT_CORRELATION_DATA_KEY) {
         props.add(prop::CORRELATION_DATA, Value::Binary(b.clone()));
     }
-    if let Some(n) = get(util::MQTT_USER_PROPERTY_EXISTS_KEY).and_then(int_value) {
-        // By position, from the properties the message holds.
-        let mut ordered = std::collections::BTreeMap::new();
-        for (name, value) in message.properties.entries() {
-            let name = saranga_storage::java::simple_string(name);
-            let Some(rest) = name.strip_prefix(util::MQTT_USER_PROPERTY_KEY_PREFIX) else {
-                continue;
-            };
-            let (index, key) = rest.split_once('.').unwrap_or((rest, ""));
-            let position: usize = index
-                .parse()
-                .map_err(|_| format!("For input string: \"{index}\""))?;
-            if position >= n.max(0) as usize {
-                return Err(format!("Index {position} out of bounds for length {n}"));
-            }
-            ordered.insert(
-                position,
-                (key.to_owned(), string_value(value).unwrap_or_default()),
-            );
-        }
-        for (k, v) in ordered.into_values() {
+    if get(util::MQTT_USER_PROPERTY_EXISTS_KEY).is_some() {
+        for (k, v) in user_properties(s, message) {
             props.add_user(k, v);
         }
     }
@@ -897,7 +1012,7 @@ fn publish_properties(
             ((message.expiration.wrapping_sub(now_millis()) as f64 / 1000.0).round() as i64) as i32;
         props.add_int(prop::MESSAGE_EXPIRY_INTERVAL, left);
     }
-    Ok(props)
+    props
 }
 
 /// `MQTTSession` with its managers: what the client's connection drives
@@ -1118,7 +1233,7 @@ impl Core {
             None => {
                 let mut spec = QueueSpec::new(retain_address.as_str(), retain_address.as_str());
                 spec.auto_created = true;
-                po.create_queue(spec, false)?
+                po.create_queue(spec, true)?
             }
         };
         // The message replaced goes in the same transaction as its
@@ -1385,9 +1500,15 @@ impl Core {
                         lock(&self.shared.consumer_qos).insert(c, qos);
                         if old_no_local != no_local {
                             self.session.close_consumer(c, false).await;
+                            let removed =
+                                lock(&self.state).remove_core_delivery_infos(queue.name());
                             let c = self.create_consumer(&queue, qos, no_local, Some(c)).await?;
                             if let Some(item) = lock(&self.state).subscriptions.get_mut(&filter) {
                                 item.consumer = Some(c);
+                            }
+                            if removed > 0 {
+                                self.wake_consumers();
+                                self.retry_stalled();
                             }
                         }
                     }
@@ -1556,6 +1677,7 @@ impl Core {
         let sink = Arc::new(MqttSink {
             shared: self.shared.clone(),
             consumer_id: cid,
+            queue_name: SimpleString::from(&**queue.name()),
             queue: OnceLock::new(),
         });
         self.session
@@ -1650,8 +1772,23 @@ impl Core {
                 continue;
             };
             if let Some(c) = item.consumer {
+                let sub_queue = self.session.consumer_queue(c).map(|q| q.name().clone());
                 self.session.close_consumer(c, false).await;
                 lock(&self.shared.consumer_qos).remove(&c);
+                if let Some(sub_queue) = sub_queue {
+                    let removed_infos = lock(&self.state).remove_core_delivery_infos(&sub_queue);
+                    let released_corrs = self.manager.correlations.remove_for_queue(
+                        &broker,
+                        &self.client_id,
+                        &sub_queue,
+                    );
+                    if removed_infos > 0 {
+                        self.wake_consumers();
+                    }
+                    if removed_infos > 0 || released_corrs > 0 {
+                        self.retry_stalled();
+                    }
+                }
             }
             let result: Result<(), BrokerError> = async {
                 if util::is_shared(topic)
@@ -1710,8 +1847,9 @@ impl Core {
         self.remove_subscriptions(&topics, enforce_security, false)
             .await;
         let broker = self.broker();
+        let prefix = self.prefix();
         self.manager.correlations.clear(&broker, &self.client_id);
-        lock(&self.state).clear(&broker);
+        lock(&self.state).clear(&broker, &prefix);
     }
 
     /// `sendWillMessage`.
@@ -1799,16 +1937,19 @@ impl Core {
             return;
         };
         if !self.session.has_consumer(info.consumer_id) {
-            tracing::warn!(
-                "AMQ834014: MQTT client {} acknowledged packet {packet_id}, but internal consumer {} is gone (session {}). Completing packet-level settlement so the Receive Maximum slot is freed.",
-                self.client_id,
-                info.consumer_id,
-                if self.session.is_closed() {
-                    "closed"
-                } else {
-                    "not closed"
-                }
-            );
+            if self.session.is_closed() {
+                tracing::debug!(
+                    "MQTT client {} sent an acknowledgement for packet {packet_id}, but internal consumer {} was not found because the session is closed.",
+                    self.client_id,
+                    info.consumer_id
+                );
+            } else {
+                tracing::warn!(
+                    "AMQ834014: MQTT client {} acknowledged packet {packet_id}, but internal consumer {} is gone. Completing packet-level settlement so the Receive Maximum slot is freed.",
+                    self.client_id,
+                    info.consumer_id
+                );
+            }
             self.ack_without_consumer(packet_id, needs_pubrel, info.key);
             return;
         }
@@ -1957,6 +2098,58 @@ impl Core {
         self.ack_reply(packet_id, reason::SUCCESS, needs_pubrel);
     }
 
+    fn wake_consumers(&mut self) {
+        let consumers: Vec<i64> = lock(&self.state)
+            .subscriptions
+            .values()
+            .filter_map(|i| i.consumer)
+            .collect();
+        for c in consumers {
+            self.session.prompt_delivery(c);
+        }
+    }
+
+    /// `removePacketIdFromCache`: removes `packet_id` from `publish_cache` or
+    /// `pubrec_cache` in a committed transaction, awaiting storage completion
+    /// so the journal delete is synced before replying or releasing state.
+    async fn remove_packet_id_from_cache(
+        &mut self,
+        is_pubrec: bool,
+        packet_id: i32,
+        received_type: &str,
+        cached_type: &str,
+    ) -> Result<(), BrokerError> {
+        let prefix = self.prefix();
+        let tx = self.session.new_transaction();
+        let result = (|| {
+            let deleted = {
+                let mut s = lock(&self.state);
+                let cache = if is_pubrec {
+                    s.pubrec_cache(&prefix)
+                } else {
+                    s.publish_cache(&prefix)
+                };
+                cache.remove_in(&self.session, packet_id, &tx)?
+            };
+            if !deleted {
+                tracing::debug!(
+                    "MQTT client {} sent {received_type} for packet {packet_id} but no corresponding {cached_type} was found in the cache",
+                    self.client_id
+                );
+            }
+            self.session.commit_tx(&tx)
+        })();
+        if let Err(e) = result {
+            let _ = self.session.rollback_tx(&tx);
+            return Err(e);
+        }
+        self.session
+            .take_completion()
+            .wait()
+            .await
+            .map_err(|e| BrokerError::new(ErrorType::IoError, e.to_string()))
+    }
+
     /// Deliveries that found no packet ID free go back to their queues, to
     /// be delivered again now that one may be.
     fn retry_stalled(&mut self) {
@@ -2019,20 +2212,12 @@ impl Core {
         self.stop_subscriptions().await;
         self.session.set_started(false).await;
         self.session.close(failure).await;
-        let (expiry, is_will, will_delay) = {
-            let mut s = lock(&self.state);
-            s.attached = false;
-            s.disconnected_time = now_millis();
-            s.clear_topic_aliases();
-            s.send_quota = 0;
-            s.reserved.clear();
-            s.clear_core_delivery_info();
-            (
-                s.client_session_expiry_interval,
-                s.is_will,
-                s.will.delay_interval,
-            )
-        };
+        let (expiry, is_will, will_delay, cleanup_guard) = self.manager.detach_for_stop(
+            &self.client_id,
+            &self.state,
+            self.version == Version::V5,
+            self.clean,
+        );
         let mut removed = false;
         if self.version == Version::V5 {
             if expiry == 0 {
@@ -2040,8 +2225,11 @@ impl Core {
                 if is_will && want_will {
                     self.send_will_message().await;
                 }
-                self.clean(false).await;
-                self.manager.remove_session_state(&self.client_id);
+                if cleanup_guard.is_some() {
+                    self.clean(false).await;
+                    self.manager
+                        .remove_session_state(&self.client_id, &self.state);
+                }
                 removed = true;
             } else if is_will && want_will && will_delay <= 0 {
                 // No Will Delay Interval (5.0 3.1.3.2.2): the will goes now, not when the
@@ -2053,12 +2241,16 @@ impl Core {
                 self.send_will_message().await;
             }
             if self.clean || expiry == 0 {
-                self.clean(false).await;
-                self.manager.remove_session_state(&self.client_id);
+                if cleanup_guard.is_some() {
+                    self.clean(false).await;
+                    self.manager
+                        .remove_session_state(&self.client_id, &self.state);
+                }
                 removed = true;
             }
         }
         self.flush();
+        drop(cleanup_guard);
         !removed
     }
 }
@@ -2216,6 +2408,11 @@ pub async fn serve(
         broker.clone(),
         client.clone(),
     ));
+    let decoder_max_packet_size = if settings.maximum_packet_size > 0 {
+        settings.maximum_packet_size as usize
+    } else {
+        util::MAX_PACKET_SIZE as usize
+    };
     let mut conn = Conn {
         broker,
         manager,
@@ -2226,7 +2423,7 @@ pub async fn serve(
         out,
         events: events_tx,
         control: control_tx,
-        decoder: codec::Decoder::new(),
+        decoder: codec::Decoder::with_max_packet_size(decoder_max_packet_size),
         version: None,
         client_id: None,
         client_id_assigned: false,
@@ -2352,16 +2549,33 @@ impl Conn {
             match decoded {
                 Err(e) => {
                     tracing::debug!("Disconnecting client due to message decoding failure. {e}");
-                    if self.v5() {
-                        self.send_disconnect(reason::MALFORMED_PACKET);
+                    match e {
+                        codec::DecodeError::PacketTooLarge { connect_version } => {
+                            if connect_version == Some(Version::V5) {
+                                let bytes = codec::connack(
+                                    Version::V5,
+                                    false,
+                                    reason::PACKET_TOO_LARGE,
+                                    &Properties::default(),
+                                );
+                                self.send(bytes);
+                            } else if self.v5() {
+                                self.send_disconnect(reason::PACKET_TOO_LARGE);
+                            }
+                        }
+                        codec::DecodeError::Malformed(_) => {
+                            if self.v5() {
+                                self.send_disconnect(reason::MALFORMED_PACKET);
+                            }
+                        }
                     }
                     self.disconnect(true).await;
                 }
                 // Management closed the session (`closeSessionWithID`).
                 Ok(packet) if self.core.as_ref().is_some_and(|c| c.session.is_closed()) => {
                     let client_id = self.core.as_ref().map(|c| c.client_id.clone());
-                    tracing::error!(
-                        "AMQ834015: Unable to handle MQTT packet [{}] from {}. Internal session is closed.",
+                    tracing::debug!(
+                        "Unable to handle MQTT packet [{}] from {}. Internal session is closed.",
                         packet.name(),
                         client_id.as_deref().unwrap_or("null")
                     );
@@ -2407,6 +2621,14 @@ impl Conn {
                 if let Some(v) = properties.int(prop::SESSION_EXPIRY_INTERVAL)
                     && let Some(core) = &mut self.core
                 {
+                    let original = lock(&core.state).client_session_expiry_interval;
+                    if original == 0 && v != 0 {
+                        if self.v5() {
+                            self.send_disconnect(reason::PROTOCOL_ERROR);
+                        }
+                        self.disconnect(true).await;
+                        return;
+                    }
                     // A retained session keeps its revised expiry across a
                     // restart: persist the new interval now, while the session
                     // is still open. An expiry of 0 ends the session, so stop()
@@ -2489,12 +2711,26 @@ impl Conn {
                         .publish_cache(&prefix)
                         .contains(&broker, p.packet_id)
                 {
-                    tracing::warn!(
-                        "AMQ834009: Ignoring duplicate MQTT QoS2 PUBLISH; packet ID: {}; client ID: {}.",
-                        p.packet_id,
-                        core.client_id
-                    );
-                    core.send_pub_reply(5, p.packet_id, reason::SUCCESS);
+                    let mut code = reason::SUCCESS;
+                    if p.dup {
+                        tracing::info!(
+                            "AMQ834017: Ignoring duplicate MQTT QoS2 PUBLISH (DUP flag set); packet ID: {}; client ID: {}. Expected reuse of an in-flight packet ID.",
+                            p.packet_id,
+                            core.client_id
+                        );
+                    } else {
+                        tracing::warn!(
+                            "AMQ834009: Ignoring duplicate MQTT QoS2 PUBLISH (DUP flag not set); packet ID: {}; client ID: {}. Unexpected reuse of an in-flight packet ID.",
+                            p.packet_id,
+                            core.client_id
+                        );
+                        if core.version == Version::V5
+                            && self.settings.reject_unexpected_duplicate_packet_id
+                        {
+                            code = reason::PACKET_IDENTIFIER_IN_USE;
+                        }
+                    }
+                    core.send_pub_reply(5, p.packet_id, code);
                     return Ok(());
                 }
                 match core.send_to_queue(p, false).await {
@@ -2521,22 +2757,14 @@ impl Conn {
                 Ok(())
             }
             Packet::PubRel { packet_id, .. } => {
-                let removed = lock(&core.state)
-                    .publish_cache(&prefix)
-                    .remove(&broker, packet_id);
-                if !removed {
-                    tracing::debug!(
-                        "MQTT client {} sent PUBREL for packet {packet_id} but no corresponding PUBLISH was found in the cache",
-                        core.client_id
-                    );
-                }
+                core.remove_packet_id_from_cache(false, packet_id, "PUBREL", "PUBLISH")
+                    .await?;
                 core.send_pub_reply(7, packet_id, reason::SUCCESS);
                 Ok(())
             }
             Packet::PubComp { packet_id, .. } => {
-                lock(&core.state)
-                    .pubrec_cache(&prefix)
-                    .remove(&broker, packet_id);
+                core.remove_packet_id_from_cache(true, packet_id, "PUBCOMP", "PUBREC")
+                    .await?;
                 // [MQTT] 4.9: the QoS 2 slot is held until PUBCOMP. Release it
                 // now and wake any subscription waiting for a slot — but only
                 // if this connection actually reserved the slot (see
@@ -3006,7 +3234,11 @@ impl Conn {
                 s.client_topic_alias_maximum = props.int(prop::TOPIC_ALIAS_MAXIMUM);
                 self.connack_properties(&client_id)
             } else {
-                s.client_session_expiry_interval = self.settings.default_session_expiry_interval;
+                s.client_session_expiry_interval = if clean_start {
+                    0
+                } else {
+                    self.settings.default_session_expiry_interval
+                };
                 Properties::default()
             }
         };
@@ -3175,6 +3407,6 @@ async fn clean_restored(manager: &StateManager, state: &StateRef, client_id: &st
         }
     }
     manager.correlations.clear(&broker, client_id);
-    lock(state).clear(&broker);
+    lock(state).clear(&broker, &manager.internal_prefix);
     manager.remove_durable_state(client_id).await;
 }

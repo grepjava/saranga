@@ -445,7 +445,7 @@ pub fn write(dir: &std::path::Path) {
             version: 0,
             client_id: "mqtt-client".into(),
             core_message_id: msg_id,
-            address: SimpleString::from("addr"),
+            queue_name: SimpleString::from("addr"),
             packet_id: 12,
         }
         .encode(),

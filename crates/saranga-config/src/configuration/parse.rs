@@ -31,9 +31,18 @@ impl MaskSettings for Configuration {
 /// `parseMainConfig(e, config)` on a new `ConfigurationImpl`, then
 /// `setConfigurationUrl(url)` as `FileConfiguration.parse` does.
 pub fn parse_main_config(core: Node<'_, '_>, url: Option<&str>) -> Result<Configuration> {
+    parse_main_config_with(core, url, false)
+}
+
+pub(crate) fn parse_main_config_with(
+    core: Node<'_, '_>,
+    url: Option<&str>,
+    ignore_security_setting_plugins: bool,
+) -> Result<Configuration> {
     let mut config = Configuration::default();
     Parser {
         page_max_size_used: false,
+        ignore_security_setting_plugins,
     }
     .parse(core, &mut config)?;
     config.configuration_url = url.map(str::to_owned);
@@ -43,6 +52,8 @@ pub fn parse_main_config(core: Node<'_, '_>, url: Option<&str>) -> Result<Config
 struct Parser {
     /// `printPageMaxSizeUsed`: AMQ224117 is logged once.
     page_max_size_used: bool,
+    /// `ignoreSecuritySettingPlugins`: skip `<security-setting-plugin>` on reload.
+    ignore_security_setting_plugins: bool,
 }
 
 /// `getString(e, name, def, NOT_NULL_OR_EMPTY)`.
@@ -131,6 +142,13 @@ fn deprecated(option: &str, alternative: &str) {
     tracing::info!(
         target: SERVER_LOGGER,
         "AMQ221038: Configuration option '{option}' is deprecated and will be removed in a future version. Use '{alternative}' instead. Consult the manual for details."
+    );
+}
+
+fn deprecated_option(option: &str) {
+    tracing::info!(
+        target: SERVER_LOGGER,
+        "AMQ224173: Configuration option '{option}' is deprecated and will be removed in a future version. Consult the manual for details."
     );
 }
 
@@ -392,6 +410,7 @@ impl Parser {
             }
             for node in children(federations) {
                 if node.tag_name().name().eq_ignore_ascii_case("federation") {
+                    deprecated("federation", "amqp-federation");
                     let federation = crate::parser::parse_federation(node, config)?;
                     config.federation_configurations.push(federation);
                 }
@@ -694,7 +713,7 @@ impl Parser {
         parse_resource_limits(e, config)?;
         parse_queues(e);
         parse_addresses(e, config)?;
-        parse_security(e, config)?;
+        parse_security(e, config, self.ignore_security_setting_plugins)?;
         parse_broker_plugins(e, config)?;
         parse_metrics(e, config)?;
 
@@ -812,6 +831,7 @@ fn parse_ha_policy(e: Node<'_, '_>, config: &mut Configuration) -> Result<()> {
         match ha_type {
             "replication" => {
                 if let Some(colocated) = first(e, "colocated") {
+                    deprecated_option("colocated");
                     config.ha_policy_configuration = Some(HaPolicyConfiguration::Colocated(
                         colocated_policy(colocated, true)?,
                     ));
@@ -848,6 +868,7 @@ fn parse_ha_policy(e: Node<'_, '_>, config: &mut Configuration) -> Result<()> {
             }
             "shared-store" => {
                 if let Some(colocated) = first(e, "colocated") {
+                    deprecated_option("colocated");
                     config.ha_policy_configuration = Some(HaPolicyConfiguration::Colocated(
                         colocated_policy(colocated, false)?,
                     ));
@@ -1455,6 +1476,10 @@ fn cluster_connection_from_uri(name: &str, uri: &str) -> Result<ClusterConnectio
     out.cluster_notification_attempts = c.notification_attempts;
     out.client_id = c.client_id;
     out.topology_scanner_attempts = c.topology_scanner_attempts;
+    out.scale_down_reaper_period = c.scale_down_reaper_period;
+    out.scale_down_reaper_grace_ticks = c.scale_down_reaper_grace_ticks;
+    out.scale_down_reaper_max_attempts = c.scale_down_reaper_max_attempts;
+    out.treat_disconnect_as_permanent = c.treat_disconnect_as_permanent;
     Ok(out)
 }
 
@@ -1539,6 +1564,16 @@ fn parse_cluster_connection(
     c.topology_scanner_attempts = s
         .i32("topology-scanner-attempts", Check::MinusOneOrGeZero)?
         .unwrap_or(30);
+    c.scale_down_reaper_period = s
+        .i64("scale-down-reaper-period", Check::MinusOneOrGeZero)?
+        .unwrap_or(1000);
+    c.scale_down_reaper_grace_ticks = s
+        .i32("scale-down-reaper-grace-ticks", Check::GtZero)?
+        .unwrap_or(10);
+    c.scale_down_reaper_max_attempts = s
+        .i32("scale-down-reaper-max-attempts", Check::MinusOneOrGeZero)?
+        .unwrap_or(30);
+    c.treat_disconnect_as_permanent = s.bool("treat-disconnect-as-permanent").unwrap_or(true);
     let mut discovery_group_name = None;
     let mut statics = Vec::new();
     for child in children(e) {
@@ -1970,7 +2005,11 @@ fn parse_addresses(e: Node<'_, '_>, config: &mut Configuration) -> Result<()> {
 
 /// `parseSecurity`: role mappings, then each `<security-setting>`, then the
 /// plugins.
-fn parse_security(e: Node<'_, '_>, config: &mut Configuration) -> Result<()> {
+fn parse_security(
+    e: Node<'_, '_>,
+    config: &mut Configuration,
+    ignore_security_setting_plugins: bool,
+) -> Result<()> {
     let Some(node) = first(e, "security-settings") else {
         return Ok(());
     };
@@ -2004,26 +2043,28 @@ fn parse_security(e: Node<'_, '_>, config: &mut Configuration) -> Result<()> {
         let roles = parse_security_roles(setting, &mappings);
         config.security_settings.put(m, roles);
     }
-    for plugin in all(node, "security-setting-plugin") {
-        let class_name = attribute(plugin, "class-name").unwrap_or_default();
-        let mut settings = JavaMap::default();
-        for child in children(plugin) {
-            if child.tag_name().name().eq_ignore_ascii_case("setting") {
-                let name = attribute(child, "name").unwrap_or_else(|| "null".to_owned());
-                let mut value = attribute(child, "value");
-                if let Some(v) = &value
-                    && mask::is_enc_masked(v)
-                {
-                    value = Some(resolve(config, "value", v)?);
+    if !ignore_security_setting_plugins {
+        for plugin in all(node, "security-setting-plugin") {
+            let class_name = attribute(plugin, "class-name").unwrap_or_default();
+            let mut settings = JavaMap::default();
+            for child in children(plugin) {
+                if child.tag_name().name().eq_ignore_ascii_case("setting") {
+                    let name = attribute(child, "name").unwrap_or_else(|| "null".to_owned());
+                    let mut value = attribute(child, "value");
+                    if let Some(v) = &value
+                        && mask::is_enc_masked(v)
+                    {
+                        value = Some(resolve(config, "value", v)?);
+                    }
+                    settings.put(name, value);
                 }
-                settings.put(name, value);
             }
+            check_security_setting_plugin(&class_name, &settings)?;
+            config.security_setting_plugins.push(SecuritySettingPlugin {
+                class_name,
+                settings,
+            });
         }
-        check_security_setting_plugin(&class_name, &settings)?;
-        config.security_setting_plugins.push(SecuritySettingPlugin {
-            class_name,
-            settings,
-        });
     }
     Ok(())
 }

@@ -263,7 +263,7 @@ async fn produce_loop(
         if spec.verbose {
             println!("{thread} Sent: {}", m.text_or_id());
         }
-        if spec.batch > 0 && sent > 0 && sent % spec.batch == 0 {
+        if spec.batch > 0 && (sent + 1) % spec.batch == 0 {
             println!("{thread} Committing transaction: {transactions}");
             transactions += 1;
             session.commit().await?;

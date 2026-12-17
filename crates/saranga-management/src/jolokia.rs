@@ -78,6 +78,9 @@ pub struct Agent {
     pub acceptors: Vec<(String, Vec<(String, String)>)>,
     /// What the platform MBeans report.
     pub process: Arc<crate::platform::Process>,
+    /// Allowed Jolokia commands from `jolokia-access.xml`'s `<commands>`.
+    /// `None` allows all commands.
+    pub allowed_commands: Option<Vec<String>>,
 }
 
 /// A platform MBean's failure, as the JDK's MBeans fail.
@@ -491,6 +494,15 @@ impl Agent {
     }
 
     async fn execute(&self, caller: &Caller, req: &Request, url: &str) -> Result<Json, Failure> {
+        if let Some(allowed) = &self.allowed_commands
+            && !allowed.iter().any(|c| c.eq_ignore_ascii_case(req.kind))
+        {
+            return Err(Failure::new(
+                "java.lang.SecurityException",
+                format!("Command type {} not allowed according to policy", req.kind),
+                403,
+            ));
+        }
         match req.kind {
             "version" => Ok(self.version(url)),
             "search" => self.search(caller, req.mbean.as_ref(), req.canonical),
@@ -528,7 +540,7 @@ impl Agent {
                     .with("agent_id", id.clone())
                     .with("server_product", "Artemis")
                     .with("server_vendor", "Apache")
-                    .with("server_version", "2.57.0")
+                    .with("server_version", "2.58.0")
                     .with("secured", false)
                     .with("url", url),
             )
@@ -1268,7 +1280,12 @@ fn acceptor_attribute(name: &str, params: &[(String, String)], started: bool, at
         "Parameters" => {
             let mut m = Json::object();
             for (k, v) in params {
-                m.put(k, v.clone());
+                let value = if k.to_ascii_lowercase().contains("password") {
+                    "****".to_owned()
+                } else {
+                    v.clone()
+                };
+                m.put(k, value);
             }
             m
         }
@@ -1440,5 +1457,99 @@ mod tests {
             error_type("removeMessages", "no code"),
             "java.lang.Exception"
         );
+    }
+
+    #[test]
+    fn acceptor_parameters_redact_passwords() {
+        let params = vec![
+            ("host".to_owned(), "0.0.0.0".to_owned()),
+            ("keyStorePassword".to_owned(), "s3cr3t".to_owned()),
+            ("trustStorePassword".to_owned(), "trustpw".to_owned()),
+            ("PASSWORD".to_owned(), "caps".to_owned()),
+            ("port".to_owned(), "61616".to_owned()),
+        ];
+        let json = super::acceptor_attribute("artemis", &params, true, "Parameters");
+        assert_eq!(json.get("host").and_then(|v| v.as_str()), Some("0.0.0.0"));
+        assert_eq!(
+            json.get("keyStorePassword").and_then(|v| v.as_str()),
+            Some("****")
+        );
+        assert_eq!(
+            json.get("trustStorePassword").and_then(|v| v.as_str()),
+            Some("****")
+        );
+        assert_eq!(json.get("PASSWORD").and_then(|v| v.as_str()), Some("****"));
+        assert_eq!(json.get("port").and_then(|v| v.as_str()), Some("61616"));
+    }
+
+    #[tokio::test]
+    async fn jolokia_commands_policy_enforced() {
+        let cors_absent = crate::Cors::parse("<restrict><cors/></restrict>");
+        assert!(cors_absent.allowed_commands.is_none());
+        assert!(cors_absent.command_allowed("version"));
+        assert!(cors_absent.command_allowed("exec"));
+
+        let cors = crate::Cors::parse(
+            "<restrict><commands><command>read</command><command>version</command></commands></restrict>",
+        );
+        assert!(cors.command_allowed("read"));
+        assert!(cors.command_allowed("version"));
+        assert!(!cors.command_allowed("exec"));
+        assert!(!cors.command_allowed("write"));
+
+        let file = saranga_config::BrokerConfig::parse(
+            r#"<configuration xmlns="urn:activemq"><core xmlns="urn:activemq:core">
+                 <persistence-enabled>false</persistence-enabled>
+                 <security-enabled>false</security-enabled>
+               </core></configuration>"#,
+        )
+        .unwrap();
+        let config = saranga_server::BrokerConfig::from_file_config(
+            &file,
+            std::sync::Arc::new(saranga_server::postoffice::SelectorFilters),
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        let broker = saranga_server::Broker::start(config).await.unwrap();
+        let agent = super::Agent {
+            broker: saranga_server::Current::new(broker.clone()),
+            domain: "org.apache.activemq.artemis".to_owned(),
+            broker_name: "0.0.0.0".to_owned(),
+            access: crate::Guard::Acl(crate::access::AccessList::default_list()),
+            agent_id: "test-agent".to_owned(),
+            acceptors: Vec::new(),
+            process: std::sync::Arc::new(crate::platform::Process::new(Vec::new())),
+            allowed_commands: cors.allowed_commands.clone(),
+        };
+        let caller = super::Caller {
+            roles: vec!["amq".to_owned()],
+            subject: None,
+            remote: None,
+        };
+        let super::Answer::Json(ok) = agent
+            .get(&caller, "version", "http://localhost/console/jolokia", true)
+            .await
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(ok.get("status").and_then(|v| v.as_i64()), Some(200));
+
+        let super::Answer::Json(denied) = agent
+            .post(
+                &caller,
+                r#"{"type":"exec","mbean":"org.apache.activemq.artemis:broker=\"0.0.0.0\"","operation":"listAddresses","arguments":[","]}"#,
+                "http://localhost/console/jolokia",
+                true,
+            )
+            .await
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(denied.get("status").and_then(|v| v.as_i64()), Some(403));
+        assert_eq!(
+            denied.get("error_type").and_then(|v| v.as_str()),
+            Some("java.lang.SecurityException")
+        );
+        broker.stop().unwrap();
     }
 }

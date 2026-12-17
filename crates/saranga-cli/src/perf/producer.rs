@@ -367,9 +367,14 @@ impl Load {
         closing: bool,
     ) -> anyhow::Result<()> {
         result?;
-        self.stats
-            .send_completed_latencies
-            .record(self.clock.now() - time);
+        let elapsed = self.clock.now() - time;
+        if elapsed < 0 {
+            self.stats
+                .negative_latencies
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.send_completed_latencies.record(elapsed);
+        }
         window.completed += 1;
         self.stats
             .completed

@@ -954,16 +954,153 @@ enum Sink {
     File(FileSink),
 }
 
+/// Log4J 2 `Filter.Result`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterResult {
+    Accept,
+    Neutral,
+    Deny,
+}
+
+impl FilterResult {
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "ACCEPT" => Some(Self::Accept),
+            "NEUTRAL" => Some(Self::Neutral),
+            "DENY" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// `ArtemisLogCodeFilter`: suppresses (or acts on) log entries by their
+/// leading `AMQ<code>:` prefix.
+#[derive(Clone, Debug)]
+struct ArtemisLogCodeFilter {
+    codes: Vec<i32>,
+    on_match: FilterResult,
+    on_mismatch: FilterResult,
+}
+
+impl ArtemisLogCodeFilter {
+    const PLUGIN_NAME: &'static str = "ArtemisLogCodeFilter";
+    const PROJECT_CODE: &'static str = "AMQ";
+    const MAX_CODE_DIGITS: usize = 9;
+
+    fn build(
+        codes: Option<&str>,
+        on_match: Option<&str>,
+        on_mismatch: Option<&str>,
+        warnings: &mut Vec<String>,
+    ) -> Option<Self> {
+        let codes = match codes {
+            Some(c) if !c.trim().is_empty() => c,
+            _ => {
+                warnings.push(format!(
+                    "{} requires a non-empty 'codes' attribute",
+                    Self::PLUGIN_NAME
+                ));
+                return None;
+            }
+        };
+        let mut parsed = Vec::new();
+        for raw in codes.split(',') {
+            let token = raw.trim();
+            if token.is_empty() {
+                warnings.push(format!(
+                    "{} found an empty log code in '{codes}'",
+                    Self::PLUGIN_NAME
+                ));
+                return None;
+            }
+            let code: i32 = match token.parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    warnings.push(format!(
+                        "{} cannot parse '{token}' as a log code; specify codes without the '{}' prefix, e.g. 222061 rather than {}222061",
+                        Self::PLUGIN_NAME,
+                        Self::PROJECT_CODE,
+                        Self::PROJECT_CODE
+                    ));
+                    return None;
+                }
+            };
+            if code < 0 {
+                warnings.push(format!(
+                    "{} does not accept the negative log code '{token}'",
+                    Self::PLUGIN_NAME
+                ));
+                return None;
+            }
+            parsed.push(code);
+        }
+        parsed.sort_unstable();
+        let on_match = on_match
+            .and_then(FilterResult::parse)
+            .unwrap_or(FilterResult::Deny);
+        let on_mismatch = on_mismatch
+            .and_then(FilterResult::parse)
+            .unwrap_or(FilterResult::Neutral);
+        Some(Self {
+            codes: parsed,
+            on_match,
+            on_mismatch,
+        })
+    }
+
+    fn parse_code(message: &str) -> Option<i32> {
+        let rest = message.strip_prefix(Self::PROJECT_CODE)?;
+        let mut code: i32 = 0;
+        for (digits, b) in rest.bytes().enumerate() {
+            if b == b':' {
+                return (digits > 0).then_some(code);
+            }
+            if !b.is_ascii_digit() || digits >= Self::MAX_CODE_DIGITS {
+                return None;
+            }
+            code = code * 10 + i32::from(b - b'0');
+        }
+        None
+    }
+
+    fn filter(&self, message: &str) -> FilterResult {
+        match Self::parse_code(message) {
+            Some(code) if self.codes.binary_search(&code).is_ok() => self.on_match,
+            _ => self.on_mismatch,
+        }
+    }
+
+    fn code_list(&self) -> String {
+        self.codes
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 struct Appender {
     layout: Pattern,
     /// A `ThresholdFilter`'s level.
     threshold: u32,
+    code_filters: Vec<ArtemisLogCodeFilter>,
     sink: Sink,
 }
 
 impl Appender {
     fn append(&self, r: &Record<'_>) {
-        if level_value(r.level) > self.threshold {
+        let mut forced_accept = false;
+        for f in &self.code_filters {
+            match f.filter(r.message) {
+                FilterResult::Deny => return,
+                FilterResult::Accept => {
+                    forced_accept = true;
+                    break;
+                }
+                FilterResult::Neutral => {}
+            }
+        }
+        if !forced_accept && level_value(r.level) > self.threshold {
             return;
         }
         let mut line = String::new();
@@ -1026,6 +1163,7 @@ impl Config {
             appenders: vec![Appender {
                 layout,
                 threshold: ALL,
+                code_filters: Vec::new(),
                 sink: if stderr { Sink::Stderr } else { Sink::Stdout },
             }],
             max_level: level,
@@ -1049,6 +1187,7 @@ impl Config {
             appenders: vec![Appender {
                 layout,
                 threshold: ALL,
+                code_filters: Vec::new(),
                 sink: Sink::Stdout,
             }],
             max_level: ERROR,
@@ -1102,10 +1241,11 @@ impl Config {
             for u in unknown {
                 warnings.push(format!("appender {name}: unknown conversion {u}"));
             }
+            let filter_prefix = format!("appender.{id}.filter.");
             let threshold = props
                 .iter()
                 .filter(|(k, v)| {
-                    k.starts_with(&format!("appender.{id}.filter."))
+                    k.starts_with(&filter_prefix)
                         && k.ends_with(".type")
                         && v.as_str() == "ThresholdFilter"
                 })
@@ -1114,6 +1254,27 @@ impl Config {
                     get(&format!("{base}.level")).and_then(parse_level)
                 })
                 .unwrap_or(ALL);
+            let mut filter_ids: Vec<&str> = entries
+                .iter()
+                .filter_map(|(k, _)| k.trim().strip_prefix(&filter_prefix))
+                .filter_map(|rest| rest.split('.').next())
+                .collect();
+            let mut seen_filters = std::collections::HashSet::new();
+            filter_ids.retain(|fid| seen_filters.insert(*fid));
+            let mut code_filters = Vec::new();
+            for fid in filter_ids {
+                let base = format!("{filter_prefix}{fid}");
+                if get(&format!("{base}.type")) == Some(ArtemisLogCodeFilter::PLUGIN_NAME)
+                    && let Some(filter) = ArtemisLogCodeFilter::build(
+                        get(&format!("{base}.codes")),
+                        get(&format!("{base}.onMatch")),
+                        get(&format!("{base}.onMismatch")),
+                        &mut warnings,
+                    )
+                {
+                    code_filters.push(filter);
+                }
+            }
             let sink = match kind {
                 "Console" => match a("target").map(str::to_ascii_uppercase).as_deref() {
                     Some("SYSTEM_ERR") => Sink::Stderr,
@@ -1196,6 +1357,7 @@ impl Config {
             appenders.push(Appender {
                 layout,
                 threshold,
+                code_filters,
                 sink,
             });
         }
@@ -1680,10 +1842,23 @@ pub fn configure(path: PathBuf, sys: Lookup) {
 fn apply(shared: &Shared, path: &Path, text: &[u8], sys: &dyn Fn(&str) -> Option<String>) -> u64 {
     let (config, warnings) = Config::parse(text, sys);
     let interval = config.monitor_interval;
+    let suppressed: Vec<String> = config
+        .appenders
+        .iter()
+        .flat_map(|a| &a.code_filters)
+        .filter(|f| f.on_match == FilterResult::Deny)
+        .map(ArtemisLogCodeFilter::code_list)
+        .collect();
     *shared.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
     tracing::callsite::rebuild_interest_cache();
     for w in warnings {
         tracing::warn!("{}: {w}", path.display());
+    }
+    for codes in suppressed {
+        tracing::info!(
+            target: "org.apache.activemq.artemis.logs.log4j.ArtemisLogCodeFilter",
+            "Log entries with the following codes are being suppressed: {codes}"
+        );
     }
     interval
 }
@@ -1917,5 +2092,132 @@ appender.f.strategy.max = 2
         assert_eq!(parse_size("512KB"), Some(512 * 1024));
         assert_eq!(parse_size("7"), Some(7));
         assert_eq!(parse_size("x"), None);
+    }
+
+    #[test]
+    fn log_code_filter_matching_and_validation() {
+        let mut warnings = Vec::new();
+        let f = ArtemisLogCodeFilter::build(
+            Some(" 224000 , 221007, 222061 "),
+            None,
+            None,
+            &mut warnings,
+        )
+        .expect("valid filter");
+        assert!(warnings.is_empty());
+        assert_eq!(f.code_list(), "221007, 222061, 224000");
+        assert_eq!(
+            f.filter("AMQ222061: Client is not being consistent"),
+            FilterResult::Deny
+        );
+        assert_eq!(
+            f.filter("AMQ224000: first line\nsecond line"),
+            FilterResult::Deny
+        );
+        assert_eq!(
+            f.filter("AMQ222062: Something else happened"),
+            FilterResult::Neutral
+        );
+        assert_eq!(
+            f.filter("AMQ222062: see also AMQ222061: for details"),
+            FilterResult::Neutral
+        );
+        assert_eq!(f.filter("222061: no prefix"), FilterResult::Neutral);
+        assert_eq!(f.filter("AMQ222061 no colon"), FilterResult::Neutral);
+        assert_eq!(f.filter("AMQ: empty digits"), FilterResult::Neutral);
+        assert_eq!(
+            f.filter("AMQ1234567890: too many digits"),
+            FilterResult::Neutral
+        );
+        assert_eq!(f.filter("plain message"), FilterResult::Neutral);
+
+        let custom = ArtemisLogCodeFilter::build(
+            Some("222061"),
+            Some("ACCEPT"),
+            Some("DENY"),
+            &mut warnings,
+        )
+        .expect("custom filter");
+        assert_eq!(custom.filter("AMQ222061: ok"), FilterResult::Accept);
+        assert_eq!(custom.filter("AMQ222062: nope"), FilterResult::Deny);
+
+        // Invalid configurations rejected with warnings
+        for bad in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("AMQ222061"),
+            Some("222061,"),
+            Some(",222061"),
+            Some("-5"),
+        ] {
+            let mut w = Vec::new();
+            assert!(
+                ArtemisLogCodeFilter::build(bad, None, None, &mut w).is_none(),
+                "expected {bad:?} to be rejected"
+            );
+            assert!(!w.is_empty(), "expected warning for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn log_code_filter_suppresses_in_appender() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("artemis.log");
+        let base = file.to_string_lossy().replace('\\', "/");
+        let text = format!(
+            "\
+rootLogger.level = INFO
+rootLogger.appenderRef.f.ref = f
+appender.f.type = File
+appender.f.name = f
+appender.f.fileName = {base}
+appender.f.layout.type = PatternLayout
+appender.f.layout.pattern = %m%n
+appender.f.filter.suppressed.type = ArtemisLogCodeFilter
+appender.f.filter.suppressed.codes = 222061,224000
+"
+        );
+        let (c, warnings) = Config::parse(text.as_bytes(), &|_| None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(c.appenders[0].code_filters.len(), 1);
+        let meta = test_meta();
+        c.log(
+            &record(
+                meta,
+                "org.apache.activemq.artemis.core.server",
+                "AMQ222061: suppressed",
+            ),
+            true,
+        );
+        c.log(
+            &record(
+                meta,
+                "org.apache.activemq.artemis.core.server",
+                "AMQ221007: allowed",
+            ),
+            true,
+        );
+        c.log(
+            &record(
+                meta,
+                "org.apache.activemq.artemis.core.server",
+                "AMQ224000: also suppressed",
+            ),
+            true,
+        );
+        c.log(
+            &record(
+                meta,
+                "org.apache.activemq.artemis.core.server",
+                "uncoded message",
+            ),
+            true,
+        );
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(!content.contains("AMQ222061"), "{content}");
+        assert!(!content.contains("AMQ224000"), "{content}");
+        assert!(content.contains("AMQ221007: allowed"), "{content}");
+        assert!(content.contains("uncoded message"), "{content}");
     }
 }

@@ -115,11 +115,12 @@ pub struct CoreDeliveryInfo {
     pub key: CorrelationKey,
 }
 
-/// `PacketIdCorrelationKey`: a message as delivered through one address.
+/// `PacketIdCorrelationKey`: a message as delivered through one subscription
+/// queue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CorrelationKey {
     pub message_id: i64,
-    pub address: SimpleString,
+    pub queue_name: SimpleString,
 }
 
 /// `PacketIdCache`: QoS 2 packet IDs in a duplicate-ID cache named
@@ -170,11 +171,18 @@ impl PacketIdCache {
         })
     }
 
-    /// `remove`: whether it was there.
-    pub fn remove(&mut self, broker: &Broker, packet_id: i32) -> bool {
-        self.check(broker).is_some_and(|c| {
-            saranga_server::duplicate::lock(c).remove(&util::int_to_bytes(packet_id))
-        })
+    /// `remove(packetId, tx)`: removes `packet_id` as part of `tx`. Returns
+    /// whether it was present.
+    pub fn remove_in(
+        &mut self,
+        session: &ServerSession,
+        packet_id: i32,
+        tx: &TxRef,
+    ) -> Result<bool, BrokerError> {
+        let Some(cache) = self.check(session.broker()) else {
+            return Ok(false);
+        };
+        session.remove_duplicate_in(tx, cache, &util::int_to_bytes(packet_id))
     }
 
     /// `getPacketIds`, oldest first.
@@ -350,23 +358,17 @@ impl SessionState {
     }
 
     /// `clear`.
-    pub fn clear(&mut self, broker: &Broker) {
+    pub fn clear(&mut self, broker: &Broker, prefix: &str) {
         self.subscriptions.clear();
-        if let Some(c) = &mut self.publish_cache {
-            c.clear(broker);
-        }
-        if let Some(c) = &mut self.pubrec_cache {
-            c.clear(broker);
-        }
+        self.publish_cache(prefix).clear(broker);
+        self.pubrec_cache(prefix).clear(broker);
         self.current_packet_id = 0;
         self.disconnected_time = 0;
-        self.will.message = None;
+        self.is_will = false;
+        self.will = Will::default();
         self.will_status = WillStatus::NotSent;
         self.will_generation += 1;
         self.failed = false;
-        self.will.delay_interval = 0;
-        self.will.retain = false;
-        self.will.topic = None;
         self.client_max_packet_size = 0;
         self.clear_topic_aliases();
         self.client_topic_alias_maximum = Some(0);
@@ -435,6 +437,24 @@ impl SessionState {
 
     pub fn core_delivery_info_exists(&self, packet_id: i32) -> bool {
         self.core_delivery_infos.contains_key(&packet_id)
+    }
+
+    /// `removeCoreDeliveryInfos`: drops in-flight delivery state for
+    /// `queue_name` and releases their send-quota slots.
+    pub fn remove_core_delivery_infos(&mut self, queue_name: &str) -> usize {
+        let target = SimpleString::from(queue_name);
+        let before = self.core_delivery_infos.len();
+        self.core_delivery_infos
+            .retain(|_, info| info.key.queue_name != target);
+        let removed = before - self.core_delivery_infos.len();
+        if removed > 0 {
+            self.send_quota = (self.send_quota - removed as i32).max(0);
+            tracing::debug!(
+                "Discarded {removed} in-delivery info(s) for client {} on queue {queue_name}",
+                self.client_id
+            );
+        }
+        removed
     }
 
     pub fn clear_core_delivery_info(&mut self) {
@@ -630,33 +650,33 @@ impl Correlations {
     /// `AbstractHashMapPersister.encode` with `PacketIdCorrelationKey`'s
     /// persister.
     fn encode(id: i64, client_id: &str, key: &CorrelationKey, packet_id: i32) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.i64(id)
-            .u8(0)
-            .string(&JString::from(client_id))
-            .i64(key.message_id)
-            .simple_string(&key.address)
-            .i32(packet_id);
-        w.into_vec()
+        use saranga_storage::codec::{MqttPacketIdCorrelation, RecordCodec};
+        MqttPacketIdCorrelation {
+            id,
+            version: 0,
+            client_id: JString::from(client_id),
+            core_message_id: key.message_id,
+            queue_name: key.queue_name.clone(),
+            packet_id,
+        }
+        .encode()
     }
 
     /// `reload`: a record from the journal.
     pub fn reload(&self, data: &[u8]) -> Result<(), String> {
-        let mut r = Reader::new(data);
-        let e = |e: saranga_buffer::DecodeError| e.to_string();
-        let id = r.i64().map_err(e)?;
-        let _version = r.u8().map_err(e)?;
-        let client_id = r.string().map_err(e)?.to_string_lossy();
-        let message_id = r.i64().map_err(e)?;
-        let address = r.simple_string().map_err(e)?;
-        let packet_id = r.i32().map_err(e)?;
+        use saranga_storage::codec::{MqttPacketIdCorrelation, RecordCodec};
+        let rec = MqttPacketIdCorrelation::decode(data).map_err(|e| e.to_string())?;
+        let client_id = rec.client_id.to_string_lossy();
         lock(&self.maps).add(
             &client_id,
             CorrelationKey {
-                message_id,
-                address,
+                message_id: rec.core_message_id,
+                queue_name: rec.queue_name,
             },
-            MapRecord { id, packet_id },
+            MapRecord {
+                id: rec.id,
+                packet_id: rec.packet_id,
+            },
         );
         Ok(())
     }
@@ -720,8 +740,13 @@ impl Correlations {
                 return Ok(None);
             };
             let r = records.remove(pos);
-            if records.is_empty() {
-                maps.by_key.get_mut(client_id).map(|m| m.remove(key));
+            if records.is_empty()
+                && let Some(m) = maps.by_key.get_mut(client_id)
+            {
+                m.remove(key);
+                if m.is_empty() {
+                    maps.by_key.remove(client_id);
+                }
             }
             maps.released(client_id, r.packet_id);
             r
@@ -730,16 +755,56 @@ impl Correlations {
         Ok(Some(removed.packet_id))
     }
 
-    /// `clear`: the client's map is emptied and its records deleted.
-    /// Artemis 2.57 leaves the records in the journal (see COMPAT.md).
+    /// `removePacketIdCorrelations`: removes every correlation for `client_id`
+    /// on `queue_name` and deletes its journal records.
+    pub fn remove_for_queue(&self, broker: &Broker, client_id: &str, queue_name: &str) -> usize {
+        let target = SimpleString::from(queue_name);
+        let removed: Vec<MapRecord> = {
+            let mut maps = lock(&self.maps);
+            let Some(client_map) = maps.by_key.get_mut(client_id) else {
+                return 0;
+            };
+            let keys: Vec<CorrelationKey> = client_map
+                .keys()
+                .filter(|k| k.queue_name == target)
+                .cloned()
+                .collect();
+            let mut records = Vec::new();
+            for key in keys {
+                if let Some(recs) = client_map.remove(&key) {
+                    records.extend(recs);
+                }
+            }
+            if client_map.is_empty() {
+                maps.by_key.remove(client_id);
+            }
+            for r in &records {
+                maps.released(client_id, r.packet_id);
+            }
+            records
+        };
+        let released = removed.len();
+        if let Some(s) = broker.storage() {
+            for r in removed {
+                if let Err(e) = s.delete_record(r.id) {
+                    tracing::warn!("{e}");
+                }
+            }
+        }
+        if released > 0 {
+            tracing::debug!(
+                "Released {released} packet ID correlation(s) for client {client_id} on queue {queue_name}"
+            );
+        }
+        released
+    }
+
+    /// `clear`: the client's map is removed and its records deleted.
     pub fn clear(&self, broker: &Broker, client_id: &str) {
         let removed = {
             let mut maps = lock(&self.maps);
             maps.in_use.remove(client_id);
-            maps.by_key
-                .get_mut(client_id)
-                .map(std::mem::take)
-                .unwrap_or_default()
+            maps.by_key.remove(client_id).unwrap_or_default()
         };
         if let Some(s) = broker.storage() {
             for r in removed.into_values().flatten() {
@@ -792,8 +857,13 @@ impl Correlations {
                 return false;
             };
             let r = records.remove(pos);
-            if records.is_empty() {
-                maps.by_key.get_mut(client_id).map(|m| m.remove(key));
+            if records.is_empty()
+                && let Some(m) = maps.by_key.get_mut(client_id)
+            {
+                m.remove(key);
+                if m.is_empty() {
+                    maps.by_key.remove(client_id);
+                }
             }
             maps.released(client_id, r.packet_id);
             r
@@ -923,6 +993,9 @@ impl StateManager {
             }
         }
         *lock(&self.store) = Some(queue);
+        // Clean out any zero-expiry or already-expired sessions left over from
+        // an ungraceful broker shutdown.
+        self.scan_sessions().await;
     }
 
     /// `getSessionState`: the client's state, made if it has none
@@ -941,9 +1014,62 @@ impl StateManager {
         lock(&self.states).contains_key(client_id)
     }
 
-    pub fn remove_session_state(&self, client_id: &str) -> Option<StateRef> {
-        tracing::debug!("Removing MQTT session state for: {client_id}");
-        lock(&self.states).remove(client_id)
+    /// Removes `client_id` from `states` only if it is still mapped to `state`.
+    pub fn remove_session_state(&self, client_id: &str, state: &StateRef) -> Option<StateRef> {
+        let mut states = lock(&self.states);
+        if states.get(client_id).is_some_and(|s| Arc::ptr_eq(s, state)) {
+            tracing::debug!("Removing MQTT session state for: {client_id}");
+            states.remove(client_id)
+        } else {
+            None
+        }
+    }
+
+    /// Detaches `state` during [`crate::connection::Core::stop`]. If the
+    /// session is ending on disconnect, registers `client_id` in `expiring`
+    /// under the `states` lock so `attach_session` and `scan_sessions`
+    /// serialize behind teardown.
+    pub fn detach_for_stop(
+        self: &Arc<Self>,
+        client_id: &str,
+        state: &StateRef,
+        v5: bool,
+        clean: bool,
+    ) -> (i32, bool, i64, Option<CleanupGuard>) {
+        let states = lock(&self.states);
+        let mut expiring = lock(&self.expiring);
+        let mut s = lock(state);
+        s.attached = false;
+        s.disconnected_time = now_millis();
+        s.clear_topic_aliases();
+        s.send_quota = 0;
+        s.reserved.clear();
+        s.clear_core_delivery_info();
+        let expiry = s.client_session_expiry_interval;
+        let is_will = s.is_will;
+        let will_delay = s.will.delay_interval;
+        drop(s);
+        let will_clean = if v5 {
+            expiry == 0
+        } else {
+            clean || expiry == 0
+        };
+        let guard = if will_clean
+            && states
+                .get(client_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, state))
+            && !expiring.contains_key(client_id)
+        {
+            let (cleaning, _) = tokio::sync::watch::channel(());
+            expiring.insert(client_id.to_owned(), cleaning);
+            Some(CleanupGuard {
+                manager: self.clone(),
+                client_id: client_id.to_owned(),
+            })
+        } else {
+            None
+        };
+        (expiry, is_will, will_delay, guard)
     }
 
     /// Attaches a connecting client to its session ([MQTT-3.1.2-4]), marking
@@ -994,12 +1120,15 @@ impl StateManager {
     /// since the scan chose it keeps its session.
     pub fn claim_expired(&self, client_id: &str, now: i64) -> Option<StateRef> {
         let mut states = lock(&self.states);
+        if lock(&self.expiring).contains_key(client_id) {
+            return None;
+        }
         let state = states.get(client_id)?.clone();
         let expired = {
             let s = lock(&state);
             let raw = s.client_session_expiry_interval;
             let expiry = i64::from(raw as u32);
-            !s.attached && raw != -1 && expiry > 0 && s.disconnected_time + expiry * 1000 < now
+            !s.attached && (raw == 0 || (raw != -1 && s.disconnected_time + expiry * 1000 < now))
         };
         if expired {
             tracing::debug!("Removing MQTT session state for: {client_id}");
@@ -1123,7 +1252,8 @@ impl StateManager {
             // (0xFFFFFFFF) means never expire, as does the broker default.
             let raw = s.client_session_expiry_interval;
             let expiry = i64::from(raw as u32);
-            if !s.attached && raw != -1 && expiry > 0 && s.disconnected_time + expiry * 1000 < now {
+            if !s.attached && (raw == 0 || (raw != -1 && s.disconnected_time + expiry * 1000 < now))
+            {
                 to_remove.push(client_id.clone());
             }
             if s.will_due(now) {
@@ -1146,6 +1276,19 @@ impl StateManager {
     }
 }
 
+/// Holds a `client_id` in [`StateManager::expiring`] while a disconnecting
+/// session cleans up, releasing and notifying waiters on drop.
+pub struct CleanupGuard {
+    manager: Arc<StateManager>,
+    client_id: String,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        self.manager.expired(&self.client_id);
+    }
+}
+
 /// Waits for what a detached session lined up.
 pub async fn wait(completion: Completion) {
     if let Err(e) = completion.wait().await {
@@ -1160,7 +1303,7 @@ mod tests {
     fn key(message_id: i64) -> CorrelationKey {
         CorrelationKey {
             message_id,
-            address: SimpleString::from("a"),
+            queue_name: SimpleString::from("c.a"),
         }
     }
 
@@ -1206,5 +1349,100 @@ mod tests {
         maps.in_use.remove("c");
         drop(maps);
         assert!(!c.contains_value("c", 8));
+    }
+
+    #[test]
+    fn correlation_encode_reload_uses_queue_name() {
+        let k = CorrelationKey {
+            message_id: 42,
+            queue_name: SimpleString::from("client.a.b"),
+        };
+        let bytes = Correlations::encode(99, "client", &k, 7);
+        let c = Correlations::default();
+        c.reload(&bytes).unwrap();
+        assert_eq!(c.packet_ids("client", &k), vec![7]);
+        assert!(c.contains_value("client", 7));
+    }
+
+    #[test]
+    fn remove_core_delivery_infos_filters_by_queue_and_updates_quota() {
+        let mut s = SessionState::new("c");
+        s.send_quota = 3;
+        s.put_core_delivery_info(
+            1,
+            CoreDeliveryInfo {
+                consumer_id: 10,
+                key: CorrelationKey {
+                    message_id: 100,
+                    queue_name: SimpleString::from("c.q1"),
+                },
+            },
+        );
+        s.put_core_delivery_info(
+            2,
+            CoreDeliveryInfo {
+                consumer_id: 10,
+                key: CorrelationKey {
+                    message_id: 101,
+                    queue_name: SimpleString::from("c.q1"),
+                },
+            },
+        );
+        s.put_core_delivery_info(
+            3,
+            CoreDeliveryInfo {
+                consumer_id: 11,
+                key: CorrelationKey {
+                    message_id: 102,
+                    queue_name: SimpleString::from("c.q2"),
+                },
+            },
+        );
+        assert_eq!(s.remove_core_delivery_infos("c.q1"), 2);
+        assert_eq!(s.send_quota, 1);
+        assert!(!s.core_delivery_info_exists(1));
+        assert!(!s.core_delivery_info_exists(2));
+        assert!(s.core_delivery_info_exists(3));
+    }
+
+    #[tokio::test]
+    async fn correlations_do_not_leak_empty_client_maps() {
+        let broker = Broker::start(saranga_server::BrokerConfig::new(Arc::new(
+            saranga_server::postoffice::SelectorFilters,
+        )))
+        .await
+        .unwrap();
+        let c = Correlations::default();
+        let k1 = CorrelationKey {
+            message_id: 1,
+            queue_name: SimpleString::from("c1.q1"),
+        };
+        let k2 = CorrelationKey {
+            message_id: 2,
+            queue_name: SimpleString::from("c1.q2"),
+        };
+        c.put(&broker, "c1", k1.clone(), 1);
+        c.put(&broker, "c1", k2.clone(), 2);
+        c.put(&broker, "c2", k1.clone(), 1);
+
+        assert_eq!(c.remove_for_queue(&broker, "c1", "c1.q1"), 1);
+        assert!(!c.contains_value("c1", 1));
+        assert!(c.contains_value("c1", 2));
+        assert!(lock(&c.maps).by_key.contains_key("c1"));
+
+        assert_eq!(c.remove_for_queue(&broker, "c1", "c1.q2"), 1);
+        assert!(!lock(&c.maps).by_key.contains_key("c1"));
+        assert!(!lock(&c.maps).in_use.contains_key("c1"));
+
+        c.clear(&broker, "c2");
+        assert!(!lock(&c.maps).by_key.contains_key("c2"));
+        assert!(!lock(&c.maps).in_use.contains_key("c2"));
+
+        c.put(&broker, "c3", k1.clone(), 5);
+        assert!(c.forget(&broker, "c3", &k1, 5));
+        assert!(!lock(&c.maps).by_key.contains_key("c3"));
+        assert!(!lock(&c.maps).in_use.contains_key("c3"));
+
+        broker.stop().unwrap();
     }
 }

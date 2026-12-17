@@ -81,7 +81,7 @@ operation@Update;recordID=123;userRecordType=41;isUpdate=true;compactCount=0;Pag
 
 operation@AddRecord;recordID=124;userRecordType=43;isUpdate=false;compactCount=0;PageCountPendingImpl [queueID=102, pageID=6]
 operation@AddRecord;recordID=125;userRecordType=53;isUpdate=false;compactCount=0;MapRecord{collectionID=102, id=5, key=AckRetry{nodeID='node-a', messageID=114, reason=EXPIRED, pageAttempts=0, queueAttempts=0, viewCount=0}, value=AckRetry{nodeID='node-a', messageID=114, reason=EXPIRED, pageAttempts=0, queueAttempts=0, viewCount=0}}
-operation@AddRecord;recordID=126;userRecordType=54;isUpdate=false;compactCount=0;** null **
+operation@AddRecord;recordID=126;userRecordType=54;isUpdate=false;compactCount=0;MapRecord{collectionID=mqtt-client, id=6, key=PacketIdCorrelation[coreMessageId=114, queueName=addr], value=12}
 operation@AddRecord;recordID=127;userRecordType=49;isUpdate=false;compactCount=0;** null **
 operation@AddRecord;recordID=128;userRecordType=31;isUpdate=false;compactCount=0;ADD-MESSAGE is not supported any longer, use export/import
 operation@AddRecordTX;txID=129,recordID=130;userRecordType=32;isUpdate=false;compactCount=0;AddRef;QueueEncoding [queueID=102]
@@ -120,7 +120,7 @@ recordID=123;userRecordType=41;isUpdate=true;compactCount=0;PageCountRecordInc [
 
 recordID=124;userRecordType=43;isUpdate=false;compactCount=0;PageCountPendingImpl [queueID=102, pageID=6]
 recordID=125;userRecordType=53;isUpdate=false;compactCount=0;MapRecord{collectionID=102, id=5, key=AckRetry{nodeID='node-a', messageID=114, reason=EXPIRED, pageAttempts=0, queueAttempts=0, viewCount=0}, value=AckRetry{nodeID='node-a', messageID=114, reason=EXPIRED, pageAttempts=0, queueAttempts=0, viewCount=0}}
-recordID=126;userRecordType=54;isUpdate=false;compactCount=0;** null **
+recordID=126;userRecordType=54;isUpdate=false;compactCount=0;MapRecord{collectionID=mqtt-client, id=6, key=PacketIdCorrelation[coreMessageId=114, queueName=addr], value=12}
 recordID=127;userRecordType=49;isUpdate=false;compactCount=0;** null **
 recordID=128;userRecordType=31;isUpdate=false;compactCount=0;ADD-MESSAGE is not supported any longer, use export/import
 ### Page Counters

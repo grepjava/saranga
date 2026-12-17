@@ -1,8 +1,16 @@
 # Changelog
 
-Each release of Saranga, newest first. Saranga is inspired by Apache ActiveMQ Artemis 2.57.0 and works interchangeably with it. [COMPAT.md](COMPAT.md) lists where the two differ.
+Each release of Saranga, newest first. Saranga is inspired by Apache ActiveMQ Artemis 2.58.0 and works interchangeably with it. [COMPAT.md](COMPAT.md) lists where the two differ.
 
 ## Unreleased
+
+### Artemis 2.58.0 parity
+
+- **Wire & storage**: Core protocol version bumped to 137 (`2.58.0`); AMQP embed wire format v2 (`AMQPMessagePersisterV4` / `AMQPLargeMessagePersisterV2`) with `ARTEMIS_AMQP_EMBED_WIRE_VERSION` override, bridge version negotiation, and immutable `BASE_MEMORY_OVERHEAD = 1300` AMQP size estimation; `TypedProperties` property-count guard (`AMQ209006`).
+- **Security & RBAC hardening**: removed `hawtio` allowlist/unchecked-domain bypass, added `canInvoke` to default `view-permission-method-match-pattern`, added `<commands>` restriction to `jolokia-access.xml` and `saranga upgrade`, empty deny-all default `AccessList`, redacted acceptor `*password*` parameters in management responses, closed connections on re-authentication failure (`AMQ229265`), single connection-scoped handshake timeout (`AMQ224088`), DOTALL wildcard matching for `#`, certificate login `normalise` option (`ARTEMIS-6264`), OpenWire frame/inflated-body limits (`openwireInitialMaxFrameSize`, `openwireMaxFrameSize`, `openwireMaxInflatedMessageDataSize`), and STOMP frame limits (`stompInitialMaxFrameSize`, `stompMaxFrameSize`, `AMQ339042`/`AMQ339043`/`AMQ339044`).
+- **MQTT**: `mqttMaxPacketSize` (1 MiB default, deprecating `maximumPacketSize`) enforced across all packets and versions at decode time, `rejectUnexpectedDuplicatePacketId` with `PUBREC(0x91)`, best-effort user properties (`AMQ834018`..`AMQ834026`), dotted/backslash queue-name escaping (`ARTEMIS-6262`), `queue_name`-keyed packet-ID correlations and leak fixes (`ARTEMIS-6292`, `6293`, `6350`), transactional QoS 2 cache removal (`ARTEMIS-6284`), clean-session restart cleanup & `DISCONNECT` expiry validation (`ARTEMIS-5780`, `6223`, `6392`, `6532`).
+- **Routing, clustering & paging**: `preserve-delivery-count-on-redistribution`, `<treat-disconnect-as-permanent>` and scale-down reaper settings on `<cluster-connection>`, AMQP federation target `auto-create` & queue `auto-delete*` policy settings, Core federation `max-hops` / `share-connection` / `maxRetryInterval` fixes (`ARTEMIS-6306`, `6308`), updated queue filter in `QueueConfiguration` (`ARTEMIS-6315`), empty-page cleanup and current-page guard (`ARTEMIS-6381`, `6393`), short large-message body dead-lettering (`ARTEMIS-6370`), slow-consumer idle rate refresh (`ARTEMIS-6222`), STOMP multicast subscription routing type (`ARTEMIS-6407`), and `Sequential` Core client load-balancing policy (`ARTEMIS-6342`).
+- **CLI, data tools & config**: Unicode box-drawing `TableOut` with `--ascii` across `queue stat`, `lock list`, `data print`, and `perf` commands; tabular `data print` with queue/routing decorations and `MQTT_PACKET_ID_CORRELATION` describe; `<divert-binding>` support in `data exp`/`imp`; `perf` transactional commits & negative-latency warnings; `ArtemisLogCodeFilter` in `log4j2.properties`; JSON broker properties `_class` discriminator & scalar-first ordering; skip `<security-setting-plugin>` on reload; `colocated` (`AMQ224173`) and `federation` (`AMQ221038`) deprecation logs.
 
 ### Storage
 

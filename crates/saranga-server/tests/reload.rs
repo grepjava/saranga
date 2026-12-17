@@ -88,11 +88,13 @@ async fn reload_reconciles() {
     );
     let orders = po.queue("orders").unwrap();
     assert_eq!(orders.config().max_consumers, 1, "queue updated");
-    // The new filter routes; the configuration queue queries report keeps
-    // the old one, as in Artemis.
+    // The new filter routes and queue queries report it immediately (ARTEMIS-6315).
     assert_eq!(orders.filter_string().as_deref(), Some("colour = 'red'"));
     assert!(orders.filter().is_some());
-    assert_eq!(orders.config().filter_string, None);
+    assert_eq!(
+        orders.config().filter_string.as_deref(),
+        Some("colour = 'red'")
+    );
     assert!(po.queue("added").is_some(), "new queue deployed");
     assert!(po.queue("forced.gone").is_none() && po.address_info("forced.gone").is_none());
     assert!(po.queue("forced.keep.a").is_some());

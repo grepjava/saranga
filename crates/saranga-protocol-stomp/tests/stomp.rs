@@ -576,3 +576,195 @@ async fn an_auto_ack_subscription_with_a_window_keeps_receiving() {
         assert!(m.starts_with("MESSAGE\n"), "message {i}: {m}");
     }
 }
+
+/// Initial and post-connect max frame sizes are enforced including for
+/// single-read complete frames, sending AMQ339042 and closing the connection.
+#[tokio::test]
+async fn stomp_initial_and_post_connect_max_frame_size() {
+    let mut acceptor = Acceptor::default();
+    acceptor
+        .params
+        .insert("stompInitialMaxFrameSize".into(), "256".into());
+    acceptor
+        .params
+        .insert("stompMaxFrameSize".into(), "1024".into());
+    let address = start_with(acceptor).await;
+
+    // Single-read complete CONNECT exceeding stompInitialMaxFrameSize -> AMQ339042 + close.
+    let mut s = TcpStream::connect(address).await.unwrap();
+    let big_login = "a".repeat(300);
+    let frame = format!("CONNECT\naccept-version:1.2\nhost:localhost\nlogin:{big_login}\n\n\0");
+    s.write_all(frame.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got))
+        .await
+        .expect("closed within 5 s")
+        .unwrap();
+    let got = String::from_utf8_lossy(&got);
+    assert!(got.starts_with("ERROR\n"), "{got}");
+    assert!(
+        got.contains("AMQ339042") && got.contains("256"),
+        "expected AMQ339042 with 256 limit: {got}"
+    );
+
+    // After CONNECT succeeds, a frame between 256 and 1024 bytes is accepted,
+    // while a single-read complete SEND > 1024 bytes gets AMQ339042 + close.
+    let mut c = Client::connect(address, "1.2").await;
+    let ok_body = "x".repeat(512);
+    c.send(&format!(
+        "SEND\ndestination:q-size\ndestination-type:ANYCAST\nreceipt:r-ok\n\n{ok_body}"
+    ))
+    .await;
+    let r = c.frame().await;
+    assert_eq!(header(&r, "receipt-id"), Some("r-ok"), "{r}");
+
+    let too_big = "y".repeat(1100);
+    c.send(&format!(
+        "SEND\ndestination:q-size\ndestination-type:ANYCAST\n\n{too_big}"
+    ))
+    .await;
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c.stream.read_to_end(&mut got))
+        .await
+        .expect("closed within 5 s")
+        .unwrap();
+    let got = String::from_utf8_lossy(&got);
+    assert!(got.starts_with("ERROR\n"), "{got}");
+    assert!(
+        got.contains("AMQ339042") && got.contains("1024"),
+        "expected AMQ339042 with 1024 limit: {got}"
+    );
+}
+
+/// Eager content-length rejection (AMQ339042) and invalid/negative content-length
+/// rejection including `-1` (AMQ339043).
+#[tokio::test]
+async fn stomp_content_length_validation_errors() {
+    let mut acceptor = Acceptor::default();
+    acceptor
+        .params
+        .insert("stompMaxFrameSize".into(), "512".into());
+    let address = start_with(acceptor).await;
+
+    // Eager content-length > stompMaxFrameSize (sent without even sending the body).
+    let mut c = Client::connect(address, "1.2").await;
+    c.stream
+        .write_all(b"SEND\ndestination:q-cl\ncontent-length:1000\n\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c.stream.read_to_end(&mut got))
+        .await
+        .expect("closed within 5 s")
+        .unwrap();
+    let got = String::from_utf8_lossy(&got);
+    assert!(got.starts_with("ERROR\n"), "{got}");
+    assert!(
+        got.contains("AMQ339042") && got.contains("512"),
+        "expected AMQ339042: {got}"
+    );
+
+    // Negative content-length (-1) and non-integer content-length -> AMQ339043 + close.
+    for bad in ["-1", "abc"] {
+        let mut c = Client::connect(address, "1.2").await;
+        c.send(&format!(
+            "SEND\ndestination:q-cl\ncontent-length:{bad}\n\nhi"
+        ))
+        .await;
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), c.stream.read_to_end(&mut got))
+            .await
+            .expect("closed within 5 s")
+            .unwrap();
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.starts_with("ERROR\n"), "{bad}: {got}");
+        assert!(
+            got.contains("AMQ339043") && got.contains(bad),
+            "expected AMQ339043 for {bad}: {got}"
+        );
+    }
+}
+
+/// ARTEMIS-6407: STOMP multicast subscriptions (both non-durable and durable)
+/// explicitly set `RoutingType::Multicast` on the subscription queue even when
+/// default address and queue routing types are `Anycast`.
+#[tokio::test]
+async fn prefixed_multicast_subscription_with_anycast_defaults_uses_multicast_routing() {
+    let mut config = BrokerConfig::new(Arc::new(SelectorFilters));
+    config.protocols = vec![Arc::new(StompProtocol)];
+    let defaults = saranga_server::settings::AddressSettings {
+        default_address_routing_type: saranga_server::RoutingType::Anycast,
+        default_queue_routing_type: saranga_server::RoutingType::Anycast,
+        ..Default::default()
+    };
+    config.settings = Arc::new(saranga_server::settings::UniformSettings(Arc::new(
+        defaults,
+    )));
+    let broker = Broker::start(config).await.unwrap();
+
+    let acceptor = Acceptor {
+        prefixes: vec![
+            ("/queue/".into(), saranga_server::RoutingType::Anycast),
+            ("/topic/".into(), saranga_server::RoutingType::Multicast),
+        ],
+        ..Acceptor::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(broker.clone().serve_acceptor(listener, acceptor));
+
+    // Non-durable multicast subscription
+    let mut c = Client::connect(address, "1.2").await;
+    c.send("SUBSCRIBE\ndestination:/topic/t-nondurable\nid:s1\nreceipt:r1\n\n")
+        .await;
+    assert_eq!(header(&c.frame().await, "receipt-id"), Some("r1"));
+    let info = broker
+        .post_office()
+        .address_info("t-nondurable")
+        .expect("address created");
+    assert!(info.routing_types.multicast);
+    assert!(
+        !info.routing_types.anycast,
+        "subscription queue must not add ANYCAST to multicast address"
+    );
+
+    c.send("SEND\ndestination:/topic/t-nondurable\nreceipt:r2\n\nHello World")
+        .await;
+    let mut received = Vec::new();
+    for _ in 0..2 {
+        received.push(c.frame().await);
+    }
+    assert!(
+        received
+            .iter()
+            .any(|f| f.starts_with("MESSAGE\n") && f.ends_with("\n\nHello World"))
+    );
+
+    // Durable multicast subscription
+    let mut durable = TcpStream::connect(address).await.unwrap();
+    durable
+        .write_all(b"CONNECT\naccept-version:1.2\nhost:localhost\nclient-id:cid1\n\n\0")
+        .await
+        .unwrap();
+    let mut dc = Client {
+        stream: durable,
+        buf: Vec::new(),
+    };
+    assert!(dc.frame().await.starts_with("CONNECTED\n"));
+    dc.send(
+        "SUBSCRIBE\ndestination:/topic/t-durable\nid:s2\ndurable-subscription-name:dsub\nreceipt:r3\n\n",
+    )
+    .await;
+    assert_eq!(header(&dc.frame().await, "receipt-id"), Some("r3"));
+    let info = broker
+        .post_office()
+        .address_info("t-durable")
+        .expect("durable address created");
+    assert!(info.routing_types.multicast);
+    assert!(
+        !info.routing_types.anycast,
+        "durable subscription queue must not add ANYCAST to multicast address"
+    );
+
+    task.abort();
+}

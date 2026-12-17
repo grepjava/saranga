@@ -178,7 +178,7 @@ pub struct FederationAddressPolicyConfig {
     pub auto_delete_delay: Option<i64>,
     pub auto_delete_message_count: Option<i64>,
     /// How many federations a message may have crossed and still be
-    /// taken; -1 for any. `broker.xml` cannot set it (see `parser.rs`).
+    /// taken; -1 for any.
     pub max_hops: i32,
     pub transformer_ref: Option<String>,
     pub enable_divert_bindings: bool,

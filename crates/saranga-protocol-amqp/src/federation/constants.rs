@@ -49,15 +49,26 @@ pub const QUEUE_INCLUDE_FEDERATED: &str = "include-federated";
 pub const QUEUE_PRIORITY_ADJUSTMENT: &str = "priority-adjustment";
 pub const ADDRESS_INCLUDES: &str = "address-includes";
 pub const ADDRESS_EXCLUDES: &str = "address-excludes";
-pub const ADDRESS_AUTO_DELETE: &str = "auto-delete";
-pub const ADDRESS_AUTO_DELETE_DELAY: &str = "auto-delete-delay";
-pub const ADDRESS_AUTO_DELETE_MSG_COUNT: &str = "auto-delete-msg-count";
+pub const AUTO_CREATE: &str = "auto-create";
+pub const AUTO_DELETE: &str = "auto-delete";
+pub const AUTO_DELETE_DELAY: &str = "auto-delete-delay";
+pub const AUTO_DELETE_MSG_COUNT: &str = "auto-delete-msg-count";
+pub const ADDRESS_AUTO_DELETE: &str = AUTO_DELETE;
+pub const ADDRESS_AUTO_DELETE_DELAY: &str = AUTO_DELETE_DELAY;
+pub const ADDRESS_AUTO_DELETE_MSG_COUNT: &str = AUTO_DELETE_MSG_COUNT;
 pub const ADDRESS_MAX_HOPS: &str = "max-hops";
 pub const ADDRESS_ENABLE_DIVERT_BINDINGS: &str = "enable-divert-bindings";
 pub const ADDRESS_ALLOW_WILDCARD_GROUPINGS: &str = "allow-wildcard-groupings";
 pub const POLICY_PROPERTIES_MAP: &str = "policy-properties-map";
 pub const TRANSFORMER_CLASS_NAME: &str = "transformer-class-name";
 pub const TRANSFORMER_PROPERTIES_MAP: &str = "transformer-properties-map";
+
+// Auto-create / auto-delete defaults.
+pub const DEFAULT_ADDRESS_AUTO_CREATE: bool = true;
+pub const DEFAULT_QUEUE_AUTO_CREATE: bool = false;
+pub const DEFAULT_QUEUE_AUTO_DELETE: bool = false;
+pub const DEFAULT_QUEUE_AUTO_DELETE_DELAY: i64 = 0;
+pub const DEFAULT_QUEUE_AUTO_DELETE_MSG_COUNT: i64 = 0;
 
 // Events.
 pub const EVENT_TYPE: &str = "x-opt-amq-federation-ev-type";
@@ -70,6 +81,7 @@ pub const REQUESTED_ADDRESS_NAME: &str = "REQUESTED_ADDRESS_NAME";
 pub const MESSAGE_HOPS_ANNOTATION: &str = "x-opt-amq-fed-hops";
 pub const MESSAGE_HOPS_PROPERTY: &str = "_AMQ_Fed_Hops";
 pub const FEDERATED_ADDRESS_SOURCE_PROPERTIES: &str = "federated-address-source-properties";
+pub const FEDERATED_QUEUE_SOURCE_PROPERTIES: &str = "federated-queue-source-properties";
 
 /// `AmqpSupport.LIFETIME_POLICY`.
 pub const LIFETIME_POLICY: &str = "lifetime-policy";

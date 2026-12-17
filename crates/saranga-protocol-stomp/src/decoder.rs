@@ -44,7 +44,9 @@ pub enum DecodeError {
     TwoCrs,
     /// `badCRs`.
     BadCrs,
-    /// A `content-length` that is not a number.
+    /// `FRAME_TOO_LARGE`: frame exceeded the active maximum frame size.
+    FrameTooLarge(usize),
+    /// `INVALID_CONTENT_LENGTH`: `content-length` is negative or not an integer.
     ContentLength(String),
 }
 
@@ -53,7 +55,7 @@ pub enum DecodeError {
 /// (heart-beats) before a frame are skipped; `Ok(None)` with only those
 /// in `buf` means nothing is pending.
 pub fn decode(rules: Rules, buf: &[u8]) -> Result<Option<(Decoded, usize)>, DecodeError> {
-    decode_lines(rules, buf, true, &mut Progress::default())
+    decode_lines(rules, buf, usize::MAX, true, &mut Progress::default())
 }
 
 /// How far a frame still arriving has been read: kept by the caller between
@@ -73,21 +75,29 @@ impl Progress {
     pub fn scanned(&self) -> usize {
         self.scanned
     }
+
+    /// Whether a frame's command has already been parsed and headers/body are in progress.
+    pub fn in_frame(&self) -> bool {
+        self.headers.is_some()
+    }
 }
 
-/// [`decode`] of a frame still arriving, read on from `progress`.
+/// [`decode`] of a frame still arriving, read on from `progress`, enforcing
+/// `max_frame_size` across command, headers, and body.
 pub fn decode_from(
     rules: Rules,
     buf: &[u8],
+    max_frame_size: usize,
     progress: &mut Progress,
 ) -> Result<Option<(Decoded, usize)>, DecodeError> {
-    decode_lines(rules, buf, true, progress)
+    decode_lines(rules, buf, max_frame_size, true, progress)
 }
 
 /// [`decode_from`], taking plain header lines whole (`fast`) or not.
 fn decode_lines(
     rules: Rules,
     buf: &[u8],
+    max_frame_size: usize,
     fast: bool,
     progress: &mut Progress,
 ) -> Result<Option<(Decoded, usize)>, DecodeError> {
@@ -95,17 +105,18 @@ fn decode_lines(
     let state = match headers {
         Some(h) if h.rules == rules => h,
         _ => {
-            let Some((command, pos)) = parse_command(rules, buf)? else {
+            let Some((command, frame_start, pos)) = parse_command(rules, buf, max_frame_size)?
+            else {
                 return Ok(None);
             };
-            headers.insert(HeaderState::new(rules, command, pos, fast))
+            headers.insert(HeaderState::new(rules, command, frame_start, pos, fast))
         }
     };
     // (Rules change only between frames, with a new `Progress`.)
     if !state.done {
         let done = match rules {
-            Rules::V10 => parse_headers_v10(buf, state)?,
-            Rules::V11 | Rules::V12 => parse_headers_v11(rules, buf, state, fast)?,
+            Rules::V10 => parse_headers_v10(buf, state, max_frame_size)?,
+            Rules::V11 | Rules::V12 => parse_headers_v11(rules, buf, state, max_frame_size, fast)?,
         };
         if !done {
             return Ok(None);
@@ -113,7 +124,16 @@ fn decode_lines(
         state.done = true;
     }
     let mut pos = state.pos;
-    let Some(body) = parse_body(rules, buf, &mut pos, state.length, scanned) else {
+    let Some(body) = parse_body(
+        rules,
+        buf,
+        state.frame_start,
+        &mut pos,
+        state.length,
+        max_frame_size,
+        scanned,
+    )?
+    else {
         return Ok(None);
     };
     // A newline after the NUL belongs to the frame.
@@ -166,9 +186,13 @@ fn command(name: &str) -> &'static str {
         .expect("a known command")
 }
 
-/// `parseCommand`: the command from its first one to three letters, and
-/// the position after its line end.
-fn parse_command(rules: Rules, buf: &[u8]) -> Result<Option<(&'static str, usize)>, DecodeError> {
+/// `parseCommand`: the command from its first one to three letters, the
+/// start of the frame after leading EOLs, and the position after its line end.
+fn parse_command(
+    rules: Rules,
+    buf: &[u8],
+    max_frame_size: usize,
+) -> Result<Option<(&'static str, usize, usize)>, DecodeError> {
     // Line ends before the command: heart-beats, or a newline after the
     // previous frame's NUL.
     let mut offset = 0;
@@ -195,6 +219,9 @@ fn parse_command(rules: Rules, buf: &[u8]) -> Result<Option<(&'static str, usize
         return Err(DecodeError::BadCrs);
     }
     if buf.len() < offset + 4 {
+        if buf.len() - offset > max_frame_size {
+            return Err(DecodeError::FrameTooLarge(max_frame_size));
+        }
         return Ok(None);
     }
     // Bytes past what arrived read as 0, as Artemis's working buffer does.
@@ -218,12 +245,15 @@ fn parse_command(rules: Rules, buf: &[u8]) -> Result<Option<(&'static str, usize
         (_, b'S') => names::STOMP,
         (_, b'U') => names::UNSUBSCRIBE,
         (Rules::V11 | Rules::V12, b'N') => names::NACK,
-        _ => return Err(DecodeError::InvalidCommand(dump(buf))),
+        _ => return Err(DecodeError::InvalidCommand(dump(&buf[offset..]))),
     };
     let eol = if rules == Rules::V12 { 2 } else { 1 };
     // `tryIncrement`: a byte must follow the line end.
     let mut pos = offset + name.len() + eol;
     if pos >= buf.len() {
+        if buf.len() - offset > max_frame_size {
+            return Err(DecodeError::FrameTooLarge(max_frame_size));
+        }
         return Ok(None);
     }
     match rules {
@@ -234,18 +264,21 @@ fn parse_command(rules: Rules, buf: &[u8]) -> Result<Option<(&'static str, usize
         }
         Rules::V11 => {
             if buf[pos - 1] != b'\n' {
-                return Err(DecodeError::InvalidCommand(dump(buf)));
+                return Err(DecodeError::InvalidCommand(dump(&buf[offset..])));
             }
         }
         Rules::V12 => {
             if buf[pos - 2] == b'\n' {
                 pos -= 1;
             } else if buf[pos - 2] != b'\r' || buf[pos - 1] != b'\n' {
-                return Err(DecodeError::InvalidCommand(dump(buf)));
+                return Err(DecodeError::InvalidCommand(dump(&buf[offset..])));
             }
         }
     }
-    Ok(Some((command(name), pos)))
+    if pos - offset > max_frame_size {
+        return Err(DecodeError::FrameTooLarge(max_frame_size));
+    }
+    Ok(Some((command(name), offset, pos)))
 }
 
 /// The headers of a frame, one per name: looked up in a list while they
@@ -262,6 +295,8 @@ struct HeaderList {
 struct HeaderState {
     rules: Rules,
     command: &'static str,
+    /// Where the frame begins (after leading heartbeat EOLs).
+    frame_start: usize,
     /// Where reading goes on.
     pos: usize,
     /// Whether the header block has ended.
@@ -283,10 +318,17 @@ struct HeaderState {
 }
 
 impl HeaderState {
-    fn new(rules: Rules, command: &'static str, pos: usize, fast: bool) -> Self {
+    fn new(
+        rules: Rules,
+        command: &'static str,
+        frame_start: usize,
+        pos: usize,
+        fast: bool,
+    ) -> Self {
         HeaderState {
             rules,
             command,
+            frame_start,
             pos,
             done: false,
             headers: HeaderList {
@@ -335,26 +377,44 @@ fn put(headers: &mut HeaderList, name: String, value: String, first_wins: bool) 
     }
 }
 
-/// `Integer.parseInt`: -1 is no length, the body read up to its NUL, as
-/// Artemis's decoders take it; another negative length is refused (Artemis
-/// fails the frame on it with a `NegativeArraySizeException`).
-fn content_length(value: &str) -> Result<Option<usize>, DecodeError> {
-    match value.parse::<i32>() {
-        Ok(-1) => Ok(None),
-        Ok(n) if n >= 0 => Ok(Some(n as usize)),
-        _ => Err(DecodeError::ContentLength(value.to_owned())),
+/// `StompDecoder.handleContentLength`: any negative integer (including `-1`)
+/// or non-integer is rejected as [`DecodeError::ContentLength`], and a
+/// declared length that already exceeds `max_frame_size` is rejected eagerly
+/// as [`DecodeError::FrameTooLarge`].
+fn content_length(
+    value: &str,
+    frame_pos: usize,
+    max_frame_size: usize,
+) -> Result<usize, DecodeError> {
+    let len = match value.parse::<i32>() {
+        Ok(n) if n >= 0 => n as usize,
+        _ => return Err(DecodeError::ContentLength(value.to_owned())),
+    };
+    if frame_pos
+        .checked_add(len)
+        .is_none_or(|total| total > max_frame_size)
+    {
+        return Err(DecodeError::FrameTooLarge(max_frame_size));
     }
+    Ok(len)
 }
 
 /// `StompDecoder.parseHeaders`: raw names and values; spaces and tabs at
 /// the start of a value are dropped. `false` while the header block has not
 /// ended in `buf`: reading goes on from `s` once more has come.
-fn parse_headers_v10(buf: &[u8], s: &mut HeaderState) -> Result<bool, DecodeError> {
+fn parse_headers_v10(
+    buf: &[u8],
+    s: &mut HeaderState,
+    max_frame_size: usize,
+) -> Result<bool, DecodeError> {
     loop {
         let Some(&b) = buf.get(s.pos) else {
             return Ok(false);
         };
         s.pos += 1;
+        if s.pos - s.frame_start > max_frame_size {
+            return Err(DecodeError::FrameTooLarge(max_frame_size));
+        }
         match b {
             b':' => {
                 if s.in_name {
@@ -373,7 +433,11 @@ fn parse_headers_v10(buf: &[u8], s: &mut HeaderState) -> Result<bool, DecodeErro
                 let value = String::from_utf8_lossy(&buf[s.start..s.pos - 1]).into_owned();
                 if let Some(n) = &s.name_v10 {
                     if n == names::CONTENT_LENGTH {
-                        s.length = content_length(&value)?;
+                        s.length = Some(content_length(
+                            &value,
+                            s.pos - s.frame_start,
+                            max_frame_size,
+                        )?);
                     }
                     put(&mut s.headers, n.clone(), value, false);
                 }
@@ -407,6 +471,7 @@ fn parse_headers_v11(
     rules: Rules,
     buf: &[u8],
     s: &mut HeaderState,
+    max_frame_size: usize,
     fast: bool,
 ) -> Result<bool, DecodeError> {
     let v12 = rules == Rules::V12;
@@ -428,11 +493,19 @@ fn parse_headers_v11(
             if let (Some((c, _)), None) = (colons.next(), colons.next())
                 && !line.iter().any(|&b| b == b'\\' || (v12 && b == b'\r'))
             {
-                s.pos = end + 1;
+                let next_pos = end + 1;
+                if next_pos - s.frame_start > max_frame_size {
+                    return Err(DecodeError::FrameTooLarge(max_frame_size));
+                }
+                s.pos = next_pos;
                 s.name = text(&line[..c]);
                 let value = text(&line[c + 1..]);
                 if s.name == names::CONTENT_LENGTH {
-                    s.length = content_length(&value)?;
+                    s.length = Some(content_length(
+                        &value,
+                        s.pos - s.frame_start,
+                        max_frame_size,
+                    )?);
                 }
                 put(&mut s.headers, s.name.clone(), value, v12);
                 if s.pos == buf.len() {
@@ -445,6 +518,9 @@ fn parse_headers_v11(
             return Ok(false);
         };
         s.pos += 1;
+        if s.pos - s.frame_start > max_frame_size {
+            return Err(DecodeError::FrameTooLarge(max_frame_size));
+        }
         s.line_start = fast && b == b'\n';
         match b {
             b'\\' => {
@@ -485,7 +561,11 @@ fn parse_headers_v11(
                 let value = text(&s.holder);
                 s.holder.clear();
                 if s.name == names::CONTENT_LENGTH {
-                    s.length = content_length(&value)?;
+                    s.length = Some(content_length(
+                        &value,
+                        s.pos - s.frame_start,
+                        max_frame_size,
+                    )?);
                 }
                 put(&mut s.headers, s.name.clone(), value, v12);
                 s.whitespace_only = true;
@@ -506,15 +586,27 @@ fn parse_headers_v11(
     Ok(true)
 }
 
-/// The first NUL in `buf` from `from`, searching only past `scanned`; when
-/// there is none, `scanned` becomes the end of `buf`.
-fn find_nul(buf: &[u8], from: usize, scanned: &mut usize) -> Option<usize> {
-    let start = from.max(*scanned).min(buf.len());
-    match buf[start..].iter().position(|&b| b == 0) {
-        Some(i) => Some(start + i),
+/// The first NUL in `buf[from..limit_end]`, searching only past `scanned`.
+/// Fails with [`DecodeError::FrameTooLarge`] if `buf` already exceeds
+/// `limit_end` without a NUL.
+fn find_nul_within(
+    buf: &[u8],
+    from: usize,
+    frame_start: usize,
+    max_frame_size: usize,
+    scanned: &mut usize,
+) -> Result<Option<usize>, DecodeError> {
+    let limit_end = frame_start.saturating_add(max_frame_size);
+    let search_end = buf.len().min(limit_end);
+    let start = from.max(*scanned).min(search_end);
+    match buf[start..search_end].iter().position(|&b| b == 0) {
+        Some(i) => Ok(Some(start + i)),
         None => {
-            *scanned = buf.len();
-            None
+            if buf.len() > limit_end {
+                return Err(DecodeError::FrameTooLarge(max_frame_size));
+            }
+            *scanned = search_end;
+            Ok(None)
         }
     }
 }
@@ -524,35 +616,50 @@ fn find_nul(buf: &[u8], from: usize, scanned: &mut usize) -> Option<usize> {
 fn parse_body(
     rules: Rules,
     buf: &[u8],
+    frame_start: usize,
     pos: &mut usize,
     length: Option<usize>,
+    max_frame_size: usize,
     scanned: &mut usize,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, DecodeError> {
     match length {
         Some(len) => {
-            let end = pos.checked_add(len)?;
-            if end.checked_add(1)? > buf.len() {
-                return None;
+            let body_start = *pos - frame_start;
+            if body_start
+                .checked_add(len)
+                .and_then(|n| n.checked_add(1))
+                .is_none_or(|total| total > max_frame_size)
+            {
+                return Err(DecodeError::FrameTooLarge(max_frame_size));
+            }
+            let Some(end) = pos.checked_add(len) else {
+                return Err(DecodeError::FrameTooLarge(max_frame_size));
+            };
+            if end.checked_add(1).is_none_or(|n| n > buf.len()) {
+                return Ok(None);
             }
             let content = buf[*pos..end].to_vec();
             match rules {
                 Rules::V10 => *pos = end + 1,
-                // The frame ends at the NUL, which may not be here yet:
-                // Artemis takes the frame anyway and reads the rest of it
-                // as the next one, so what it does depends on how the bytes
-                // arrive.
                 Rules::V11 | Rules::V12 => {
-                    let nul = find_nul(buf, end, scanned)?;
+                    let Some(nul) =
+                        find_nul_within(buf, end, frame_start, max_frame_size, scanned)?
+                    else {
+                        return Ok(None);
+                    };
                     *pos = nul + 1;
                 }
             }
-            Some(content)
+            Ok(Some(content))
         }
         None => {
-            let nul = find_nul(buf, *pos, scanned)?;
+            let Some(nul) = find_nul_within(buf, *pos, frame_start, max_frame_size, scanned)?
+            else {
+                return Ok(None);
+            };
             let content = buf[*pos..nul].to_vec();
             *pos = nul + 1;
-            Some(content)
+            Ok(Some(content))
         }
     }
 }
@@ -691,21 +798,18 @@ mod tests {
         assert_eq!(one(Rules::V10, b"SEND\ncontent-length:2\n\nab\0").1, 26);
     }
 
-    /// `content-length:-1` is no length: the body runs to its NUL, as in
-    /// Artemis's decoders. Another negative length is refused, not waited
-    /// on for bytes that never come.
+    /// Any negative or non-integer `content-length` (including `-1`) is rejected.
     #[test]
     fn a_negative_content_length() {
         for rules in [Rules::V10, Rules::V11, Rules::V12] {
-            let whole = b"SEND\ncontent-length:-1\n\nab\0SEND\n\n\0";
-            let (f, n) = one(rules, whole);
-            assert_eq!(f.body, b"ab", "{rules:?}");
-            assert_eq!(one(rules, &whole[n..]).0.command, "SEND");
-            assert_eq!(
-                decode(rules, b"SEND\ncontent-length:-2\n\nab\0"),
-                Err(DecodeError::ContentLength("-2".into())),
-                "{rules:?}"
-            );
+            for bad in ["-1", "-2", "abc", "99999999999999999999"] {
+                let frame = format!("SEND\ncontent-length:{bad}\n\nab\0");
+                assert_eq!(
+                    decode(rules, frame.as_bytes()),
+                    Err(DecodeError::ContentLength(bad.into())),
+                    "{rules:?} {bad}"
+                );
+            }
         }
     }
 
@@ -741,11 +845,16 @@ mod tests {
             if next() % 2 == 0 {
                 frame.extend_from_slice(b"\n\nbody\0");
             }
+            let limit = if next() % 3 == 0 {
+                (next() % 32) as usize + 5
+            } else {
+                usize::MAX
+            };
             for rules in [Rules::V11, Rules::V12] {
                 assert_eq!(
-                    decode_lines(rules, &frame, true, &mut Progress::default()),
-                    decode_lines(rules, &frame, false, &mut Progress::default()),
-                    "{:?} {rules:?}",
+                    decode_lines(rules, &frame, limit, true, &mut Progress::default()),
+                    decode_lines(rules, &frame, limit, false, &mut Progress::default()),
+                    "{:?} {rules:?} limit={limit}",
                     String::from_utf8_lossy(&frame)
                 );
             }
@@ -769,7 +878,11 @@ mod tests {
             let mut progress = Progress::default();
             for chunk in body.chunks(4096) {
                 buf.extend_from_slice(chunk);
-                assert!(decode_from(rules, &buf, &mut progress).unwrap().is_none());
+                assert!(
+                    decode_from(rules, &buf, 1024 * 1024, &mut progress)
+                        .unwrap()
+                        .is_none()
+                );
                 assert_eq!(
                     progress.scanned(),
                     buf.len(),
@@ -777,9 +890,83 @@ mod tests {
                 );
             }
             buf.push(0);
-            let (d, used) = decode_from(rules, &buf, &mut progress).unwrap().unwrap();
+            let (d, used) = decode_from(rules, &buf, 1024 * 1024, &mut progress)
+                .unwrap()
+                .unwrap();
             assert_eq!(used, buf.len());
             assert_eq!(d.body, &body[..length.unwrap_or(body.len())]);
+        }
+    }
+
+    /// Single-read complete frames, exact limits, eager content-length,
+    /// leading heartbeats, and pipelined small frames.
+    #[test]
+    fn max_frame_size_enforcement() {
+        for rules in [Rules::V10, Rules::V11, Rules::V12] {
+            // Single-read complete frame over limit is rejected.
+            let frame = b"SEND\ndestination:q\n\nhello world\0";
+            assert_eq!(
+                decode_from(rules, frame, frame.len() - 1, &mut Progress::default()),
+                Err(DecodeError::FrameTooLarge(frame.len() - 1)),
+                "{rules:?}"
+            );
+            // Exact limit succeeds.
+            let (d, used) = decode_from(rules, frame, frame.len(), &mut Progress::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.body, b"hello world");
+            assert_eq!(used, frame.len());
+
+            // Leading heartbeats do not count toward frame size.
+            let mut with_hb = vec![b'\n'; 500];
+            with_hb.extend_from_slice(frame);
+            let (d, used) = decode_from(rules, &with_hb, frame.len(), &mut Progress::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.body, b"hello world");
+            assert_eq!(used, with_hb.len());
+
+            // Eager content-length rejection before any body arrives.
+            let hdr_only = b"SEND\ndestination:q\ncontent-length:950\n\n";
+            assert_eq!(
+                decode_from(rules, hdr_only, 980, &mut Progress::default()),
+                Err(DecodeError::FrameTooLarge(980)),
+                "{rules:?}"
+            );
+            // Also rejected when headers + content-length + NUL > max_frame_size
+            // even though content-length line alone fit.
+            let hdr_exact = b"SEND\ncontent-length:50\na:1234567890\n\n";
+            // hdr_exact.len() == 37, + 50 + 1 == 88
+            assert_eq!(
+                decode_from(rules, hdr_exact, 87, &mut Progress::default()),
+                Err(DecodeError::FrameTooLarge(87)),
+                "{rules:?}"
+            );
+            assert_eq!(
+                decode_from(rules, hdr_exact, 88, &mut Progress::default()),
+                Ok(None),
+                "{rules:?}"
+            );
+
+            // Pipelined small frames exceeding max_frame_size in total all decode.
+            let single = b"ABORT\n\n\0";
+            let pipelined: Vec<u8> = single
+                .iter()
+                .copied()
+                .cycle()
+                .take(single.len() * 50)
+                .collect();
+            let mut at = 0;
+            let mut count = 0;
+            while at < pipelined.len() {
+                let (d, used) = decode_from(rules, &pipelined[at..], 16, &mut Progress::default())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(d.command, "ABORT");
+                at += used;
+                count += 1;
+            }
+            assert_eq!(count, 50);
         }
     }
 }

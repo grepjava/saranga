@@ -53,9 +53,15 @@ pub struct ClusterLink {
     /// `disconnectedAndDown`: the node was taken out of the topology when
     /// the connection failed, and goes back in when it is made again.
     down: AtomicBool,
+    /// `treat-disconnect-as-permanent`: whether a `DISCONNECT` from the target
+    /// node removes its record permanently rather than retrying.
+    treat_disconnect_as_permanent: bool,
 }
 
 impl ClusterLink {
+    pub(crate) fn treat_disconnect_as_permanent(&self) -> bool {
+        self.treat_disconnect_as_permanent
+    }
     /// The cluster's topology hears what this bridge's connection is told.
     pub(crate) fn topology_hook(&self) -> Option<TopologyHook> {
         self.cluster.upgrade().map(|c| c.topology_hook())
@@ -926,6 +932,7 @@ impl ClusterConnection {
             target_node_id: node_id.to_owned(),
             connector,
             down: AtomicBool::new(false),
+            treat_disconnect_as_permanent: self.config().settings.treat_disconnect_as_permanent,
         };
         let bridge = Bridge::new_cluster(broker, self.bridge_config(&queue_name), queue, link)?;
         let _ = record.bridge.set(bridge.clone());

@@ -316,7 +316,7 @@ async fn connect_and_create_session_like_java() {
     match fake.next_raw().await {
         (0, Packet::SubscribeClusterTopologyUpdatesMessageV2(s)) => {
             assert!(!s.cluster_connection);
-            assert_eq!(s.client_version, 136);
+            assert_eq!(s.client_version, 137);
         }
         other => panic!("{other:?}"),
     }
@@ -337,7 +337,7 @@ async fn connect_and_create_session_like_java() {
             assert_eq!(c.name.to_string(), s1.name());
             assert_eq!(c.name.len(), 36);
             assert_eq!(c.session_channel_id, 10);
-            assert_eq!(c.version, 136);
+            assert_eq!(c.version, 137);
             assert_eq!(c.username.unwrap().to_string(), "guest");
             assert_eq!(c.password.unwrap().to_string(), "secret");
             assert_eq!(c.min_large_message_size, 102_400);
